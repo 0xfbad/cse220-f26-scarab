@@ -25,8 +25,13 @@
 #define C_SIG_MAX 15
 #define C_DELTA_MAX 15
 #define GLOBAL_MAX 1023
+#define FILTER_TAG_MASK 0xFFF
+#define FILTER_VALID 0x1000
 #define FILTER_NL 0x2000 /* set when lab4_mlc_nl queued the line of the slot */
 #define NL_PEND_MAX 4
+#define SPP_SCALE_HOST_BIT 1
+#define SPP_SCALE_PART 0
+#define NL_HOLE_BAND_BIT 2
 
 typedef struct {
   Flag valid;
@@ -54,7 +59,7 @@ static struct {
   Addr nl_pend_line[NL_PEND_MAX]; // next line to issue of a refused window, 58 bits
   uns8 nl_pend_left[NL_PEND_MAX]; // 1 to 12
   uns8 nl_pend_head, nl_pend_n;
-  Addr nl_chain_line; // first use of the last window line, 58 bits, waits for its umlc_hit
+  Addr nl_chain_line; // window line of the latest first use, 58 bits, waits for its umlc_hit
   Flag nl_chain_valid;
 } spp;
 
@@ -87,7 +92,7 @@ void pref_spp_init(HWP* hwp) {
   spp.hwp_info = hwp->hwp_info;
   spp.dest = pref_hwp_instance_dest(hwp, PREF_TRAIN_LEVEL_UMLC);
   ASSERTUM(0, spp.dest == PREF_TO_UMLC, "the scaled pair class needs spp with DEST_MLC\n");
-  lab4_scale_host(1);
+  lab4_scale_host(SPP_SCALE_HOST_BIT);
 
   spp.st = calloc(SPP_ST_N, sizeof(Spp_St));
   spp.pt = calloc(1 << SIG_BITS, sizeof(Spp_Pt));
@@ -170,9 +175,13 @@ static uns spp_thresh(void) {
   return SPP_PF_THRESH - lab4_hole_drop(TRUE);
 }
 
+static uns16 spp_filter_tag(Addr line) {
+  return ((line / SPP_FILTER_N) & FILTER_TAG_MASK) | FILTER_VALID;
+}
+
 static Flag issue(Addr line, Flag nl) {
   uns slot = line % SPP_FILTER_N;
-  uns16 tag = ((line / SPP_FILTER_N) & 0xFFF) | 0x1000; /* bit 12 marks the slot valid */
+  uns16 tag = spp_filter_tag(line);
 
   if ((spp.filter[slot] & ~FILTER_NL) == tag) {
     STAT_EVENT(0, SPP_FILTERED);
@@ -291,7 +300,7 @@ static void spp_train(Addr line_addr, Addr load_pc) {
 
 // the slot of a line lab4_mlc_nl issued and nothing used or missed since
 static Flag nl_held(Addr line) {
-  return spp.filter[line % SPP_FILTER_N] == ((((line / SPP_FILTER_N) & 0xFFF) | 0x1000) | FILTER_NL);
+  return spp.filter[line % SPP_FILTER_N] == (spp_filter_tag(line) | FILTER_NL);
 }
 
 static Flag nl_marked(Addr line_addr) {
@@ -304,7 +313,7 @@ static Flag nl_marked(Addr line_addr) {
 }
 
 static Flag nl_gate(void) {
-  return lab4_hole_ready() && (lab4_hole_under(LAB4_MLC_NL_PCT) || lab4_hole_band(2)) &&
+  return lab4_hole_ready() && (lab4_hole_under(LAB4_MLC_NL_PCT) || lab4_hole_band(NL_HOLE_BAND_BIT)) &&
          pref_ipcp_queue_pct() <= LAB4_MLC_PAUSE_QPCT;
 }
 
@@ -316,20 +325,22 @@ static Flag nl_issue(Addr target, Flag pend, Flag fill) {
     return FALSE;
 
   // issue rewrites the slot only when the line was queued
-  if (*f != before) {
-    STAT_EVENT(0, LAB4_MLC_NL_ISSUED);
-    if (pend)
-      STAT_EVENT(0, LAB4_MLC_NL_PEND_ISSUED);
-    if (fill)
-      STAT_EVENT(0, LAB4_MLC_NL_PEND_FILL_ISSUED);
-    *f |= FILTER_NL;
-  }
+  if (*f == before)
+    return TRUE;
 
+  STAT_EVENT(0, LAB4_MLC_NL_ISSUED);
+  if (pend)
+    STAT_EVENT(0, LAB4_MLC_NL_PEND_ISSUED);
+  if (fill)
+    STAT_EVENT(0, LAB4_MLC_NL_PEND_FILL_ISSUED);
+
+  *f |= FILTER_NL;
   return TRUE;
 }
 
 static void nl_push(Addr line, uns left) {
   uns slot = (spp.nl_pend_head + spp.nl_pend_n) % LAB4_MLC_NL_PEND;
+
   if (spp.nl_pend_n == LAB4_MLC_NL_PEND) {
     STAT_EVENT(0, LAB4_MLC_NL_PEND_DROP);
     spp.nl_pend_head = (spp.nl_pend_head + 1) % LAB4_MLC_NL_PEND;
@@ -409,14 +420,16 @@ static void scale_miss(Addr line_addr, Addr load_pc) {
   Addr line;
   lab4_scale_miss(line_addr >> LOG2(DCACHE_LINE_SIZE), load_pc);
 
-  if (lab4_scale_next(0, &line) && pref_ipcp_queue_pct() > LAB4_MLC_PAUSE_QPCT)
+  if (lab4_scale_next(SPP_SCALE_PART, &line) && pref_ipcp_queue_pct() > LAB4_MLC_PAUSE_QPCT)
     STAT_EVENT(0, LAB4_SCALE_BURST_PAUSE);
-  while (lab4_scale_next(0, &line))
+
+  while (lab4_scale_next(SPP_SCALE_PART, &line))
     lab4_scale_queued(pref_addto_dest_req_queue(0, spp.dest, line, spp.hwp_info->id));
 }
 
 void pref_spp_umlc_miss(uns8 proc_id, Addr line_addr, Addr load_pc, uns32 global_hist) {
   pref_ipcp_afp_umlc_miss(line_addr >> LOG2(DCACHE_LINE_SIZE), load_pc);
+
   if (spp.nl_chain_valid) {
     STAT_EVENT(0, LAB4_MLC_NL_CHAIN_DROP);
     spp.nl_chain_valid = FALSE;
@@ -436,10 +449,11 @@ void pref_spp_umlc_miss(uns8 proc_id, Addr line_addr, Addr load_pc, uns32 global
 }
 
 void pref_spp_umlc_hit(uns8 proc_id, Addr line_addr, Addr load_pc, uns32 global_hist) {
-  lab4_scale_hit(line_addr >> LOG2(DCACHE_LINE_SIZE), load_pc);
+  Addr line = line_addr >> LOG2(DCACHE_LINE_SIZE);
+  lab4_scale_hit(line, load_pc);
   spp_train(line_addr, load_pc);
 
-  if (spp.nl_chain_valid && spp.nl_chain_line == line_addr >> LOG2(DCACHE_LINE_SIZE)) {
+  if (spp.nl_chain_valid && spp.nl_chain_line == line) {
     STAT_EVENT(0, LAB4_MLC_NL_CHAIN_FIRE);
     spp.nl_chain_valid = FALSE;
     mlc_nl(line_addr, TRUE);
@@ -450,15 +464,16 @@ void pref_spp_umlc_hit(uns8 proc_id, Addr line_addr, Addr load_pc, uns32 global_
 }
 
 void pref_spp_umlc_pref_hit(uns8 proc_id, Addr line_addr, Addr load_pc, uns32 global_hist) {
+  Addr line = line_addr >> LOG2(DCACHE_LINE_SIZE);
+
   // a first use of a burst line stays out of the spp accuracy and the window marks and chain
-  if (lab4_scale_used(line_addr >> LOG2(DCACHE_LINE_SIZE)))
+  if (lab4_scale_used(line))
     return;
 
   STAT_EVENT(0, SPP_USEFUL);
 
   // a tag with no window mark means the spp walk queued the line, not pmp
-  Addr line = line_addr >> LOG2(DCACHE_LINE_SIZE);
-  if (spp.filter[line % SPP_FILTER_N] == (((line / SPP_FILTER_N) & 0xFFF) | 0x1000))
+  if (spp.filter[line % SPP_FILTER_N] == spp_filter_tag(line))
     STAT_EVENT(0, SPP_USEFUL_OWN);
 
   // the umlc_hit of the same access opens the window, opening it here would take the per id inserts before the spp walk
@@ -466,8 +481,9 @@ void pref_spp_umlc_pref_hit(uns8 proc_id, Addr line_addr, Addr load_pc, uns32 gl
     STAT_EVENT(0, LAB4_MLC_NL_USED);
     if (spp.nl_chain_valid)
       STAT_EVENT(0, LAB4_MLC_NL_CHAIN_DROP);
+
     STAT_EVENT(0, LAB4_MLC_NL_CHAIN_LATCH);
-    spp.nl_chain_line = line_addr >> LOG2(DCACHE_LINE_SIZE);
+    spp.nl_chain_line = line;
     spp.nl_chain_valid = TRUE;
     STAT_EVENT(0, LAB4_MLC_NL_OWN_SKIP);
     return;

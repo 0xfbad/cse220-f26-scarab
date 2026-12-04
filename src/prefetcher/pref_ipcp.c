@@ -1,4 +1,4 @@
-/* ipcp, instruction pointer classifier prefetcher, pakalapati and panda, isca 2020, plus a periodic stride class */
+/* ipcp, instruction pointer classifier prefetcher, pakalapati and panda, isca 2020, the classes after CLASS_NL are additions */
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -28,23 +28,18 @@
 #define GATE_MIN 16
 #define GATE_WINDOW 64
 
-/* field widths that fit the storage budget */
-#define LINE_BITS 24
+#define LINE_BITS 24 /* low line bits a stored line keeps, the storage budget sets the width */
 #define STRIDE_MAX 4095
 #define DELTA_MAX 32767
 #define DELTA_NONE (-32768)
 #define PTT_TAG_BITS 16
-/* the line bits tempo_pack_delta spans, the event registers keep the whole line */
-#define KEPT_BITS 52
 
-#define TS_RING_MAX 16 /* ipcp_tempo_sel uses up to 8 slots */
+#define TS_RING_MAX 8
 #define TS_WINDOW 256
-#define TS_ADJ_MAX 511 /* the near event count is 9 bits */
-/* ipcp_tempo_far, events per epoch */
-#define TF_EPOCH 32768
-/* far mode packs its entries, a compact successor is a 15 bit signed line delta from its key, a wide one the low 23 line bits */
-#define TP_DELTA_BITS 15
-#define TP_WIDE_BITS 23
+#define TS_ADJ_MAX 511
+#define TF_EPOCH 32768 /* kept temporal events per general epoch */
+#define TEMPO_WAYS 4
+#define TEMPO_SETS 4864 /* the memo, the run class and the 13 bit sweep pointer are built for this geometry */
 
 /* ipcp_ps_anchor, fifo entries built */
 #define PS_ANC_MAX 32
@@ -52,7 +47,7 @@
 #define PS_DOM_ON (1u << (IPCP_PS_LA_BITS - 1)) /* the high lookahead needs the top bit */
 
 #define PAM_COLL 32 /* memo collect slots */
-#define PAM_RING_MAX 64 /* ring slots built */
+#define PAM_RING_MAX 64
 #define PAM_PROBES 3 /* temporal sets a line may lie in, each with its own index */
 #define PAM_STEP 1217 /* lines one table span apart share their first set, the step parts them by a quarter of the table in the next */
 #define PAM_WAY_TAG 11
@@ -135,7 +130,6 @@
 typedef enum {
   CLASS_GS,
   CLASS_CS,
-  CLASS_CPLX,
   CLASS_NL,
   CLASS_PS,
   CLASS_TEMPO,
@@ -150,7 +144,7 @@ typedef enum {
 
 typedef enum { MODE_FULL, MODE_ONE, MODE_SAMPLE } Ipcp_Mode;
 
-/* the dcache hook an access came through, a miss, a plain hit or the first hit of a prefetched line */
+/* EV_PREF_HIT is the first hit of a prefetched line, its later hits come as EV_HIT */
 typedef enum { EV_MISS, EV_HIT, EV_PREF_HIT } Ipcp_Event;
 
 typedef struct {
@@ -158,7 +152,6 @@ typedef struct {
   Addr last_line;
   int stride;
   uns conf;
-  uns sig;
   Addr run_front;
   int64 run_step;
   int16_t hist[PS_HIST_MAX];
@@ -166,13 +159,8 @@ typedef struct {
   uns ps_match; /* accesses whose delta matched the one a period earlier */
   uns ps_ahead; /* future accesses of the period already prefetched */
   uns g_issued, g_used;
-  uns gs_rec; /* 2 bits, trains since this ip last streamed */
+  uns gs_rec; /* 2 bits, a countdown from the last stream train of this ip */
 } Ipcp_Ip;
-
-typedef struct {
-  int delta;
-  uns conf;
-} Ipcp_Cspt;
 
 typedef struct {
   Flag valid;
@@ -203,7 +191,6 @@ static struct {
   uns q_att, q_ref, q_share;
   HWP_Type dest;
   Ipcp_Ip* ip;
-  Ipcp_Cspt* cspt;
   Ipcp_Rst* rst;
   Counter rst_cycle;
   Addr* filter;
@@ -218,11 +205,8 @@ static struct {
 
   /* next miss table of the temporal class, a target keeps its low line bits and borrows the rest from the trigger */
   struct {
-    uns tag, conf, conf2;   /* an entry is valid while a confidence or next is not zero, one out of confidence keeps next at 1 */
+    uns tag, conf, conf2; /* an entry is valid while a confidence or next is not zero, one out of confidence keeps next at 1 */
     Addr next, next2; /* the miss that followed, and the one after it */
-    Flag wide;   /* far mode format bit, a far entry is valid while its 52 payload bits are not all zero */
-    uns conf3;
-    Addr next3;  /* the third successor of a compact far entry */
   } * tempo;
   uns8* tempo_lru; /* most recently used way per set */
   Addr tempo_prev, tempo_prev2;
@@ -259,13 +243,9 @@ static struct {
   uns ts_adj, ts_n; /* near events and events of the open window, 9 and 8 bits */
   Flag ts_on;       /* the last window had enough near events to leave them out */
 
-  /* ipcp_tempo_far, far mode chains events ipcp_tempo_far lines apart and never ends, it reuses the ring above */
-  Flag tf_far;
-  uns tf_ev;              /* kept events of the open epoch, 15 bits */
-  uns tf_learn, tf_repl;  /* table learns of the open epoch and the ones that replaced a live way, 17 bits each */
-  uns tf_phase;           /* successors the open far key already has, 2 bits */
-  Flag tf_wide;           /* the open far key learns in the wide format */
-  uns tf_sweep;           /* the next set the flush sweep clears, the set count when done, 13 bits */
+  uns tf_ev;             /* kept events of the open epoch, 15 bits */
+  uns tf_learn, tf_repl; /* table learns of the open epoch and the ones that replaced a live way, 17 bits each */
+  uns tf_sweep;          /* the next set the flush sweep clears, the set count when done, 13 bits */
 
   /* ipcp_ps_anchor fifo, the 10 bit ip table slot and the low line an ip left on a far stride */
   struct {
@@ -285,6 +265,7 @@ static struct {
   Flag pam_barred;
   uns pam_cand, pam_candn; /* the low line a locked register may jump to and the 3 bit count of loads in a row that agreed on it, before the lock the loads in a row off its walk */
   Flag pam_on, pam_done; /* pam_done, memo mode ended for the rest of the run */
+  Flag pam_passed; /* a trial passed, the temporal class is off for the rest of the run */
   uns pam_iss, pam_used; /* memo issues and first uses of memo lines in the open window, 11 and 12 bits */
   /* anchors seen since the last register step, a low line and the 1 to 4 lines it stands for */
   struct {
@@ -320,7 +301,7 @@ static struct {
   } sf_a[2]; /* sift class, the two array pcs as 28 bit signatures, the low 12 pc bits under a 16 bit fold of the rest */
   Flag sf_old, sf_ord_seen; /* the older slot, the bit of a far level line the other slot loaded first */
   uns sf_order, sf_c; /* the 3 bit order vote with slot 0 opening the levels at 4 or more, the constant c of the doubling registers */
-  uns sf_rl, sf_rl_vote, sf_dx, sf_dx_vote, sf_arr; /* signature and 3 bit vote of the reload pc and of the sinking element pc, the pc of the last access to an array line by no array pc */
+  uns sf_rl, sf_rl_vote, sf_dx, sf_dx_vote, sf_arr; /* signature and 3 bit vote of the reload pc and of the sinking element pc, the signature of the last pc that is no array pc and read an array line */
   Flag sf_arr_valid;
   struct {
     Flag valid, bad;
@@ -389,9 +370,8 @@ static struct {
   uns pt_tused;            /* first uses of temporal lines in the open trial window, 16 bits */
 } ipcp;
 
-static const uns class_stat[CLASS_NUM] = {IPCP_CLASS_GS, IPCP_CLASS_CS, IPCP_CLASS_CPLX, IPCP_CLASS_NL, IPCP_CLASS_PS,
-                                           IPCP_CLASS_TEMPO, IPCP_CLASS_SPAT, IPCP_DBL_TRIG, IPCP_SIFT_LOOKUP, IPCP_DFAR_TRIG,
-                                           IPCP_AFP_TOUCH};
+/* the classes ipcp_train chooses, in enum order */
+static const uns class_stat[] = {IPCP_CLASS_GS, IPCP_CLASS_CS, IPCP_CLASS_NL, IPCP_CLASS_PS};
 
 static Flag ip_valid(const Ipcp_Ip* e) {
   return e->stride != IP_STRIDE_INVALID;
@@ -410,10 +390,6 @@ static Flag ipcp_throttled(void) {
   return class_throttled() && !lab4_quiet();
 }
 
-static uns pam_sets(void) {
-  return IPCP_TEMPO_N / IPCP_TEMPO_WAYS;
-}
-
 /* the sets a line may lie in, one while a trial holds only the sampled sets */
 static uns pam_probes(void) {
   return ipcp.pam_trial ? 1 : PAM_PROBES;
@@ -429,7 +405,7 @@ static void pam_way_put(uns i, uns64 v) {
 }
 
 static Flag pam_sampled(uns line) {
-  return line % pam_sets() % PT_SAMPLE == 0;
+  return line % TEMPO_SETS % PT_SAMPLE == 0;
 }
 
 /* TRUE while a trial holds temporal set t for the memo */
@@ -439,12 +415,12 @@ static Flag pam_lent(uns t) {
 
 /* the lent sets go back empty to both readers */
 static void pam_lend_clear(void) {
-  for (uns t = 0; t < IPCP_TEMPO_N / IPCP_TEMPO_WAYS; t++) {
+  for (uns t = 0; t < TEMPO_SETS; t++) {
     if (!pam_lent(t))
       continue;
 
-    for (uns w = 0; w < IPCP_TEMPO_WAYS; w++)
-      ipcp.tempo[t * IPCP_TEMPO_WAYS + w] = (typeof(*ipcp.tempo)){0};
+    for (uns w = 0; w < TEMPO_WAYS; w++)
+      ipcp.tempo[t * TEMPO_WAYS + w] = (typeof(*ipcp.tempo)){0};
     ipcp.tempo_lru[t] = 0;
   }
 }
@@ -455,15 +431,14 @@ void pref_ipcp_init(HWP* hwp) {
 
   ASSERTM(0, NUM_CORES == 1, "ipcp models one core\n");
   ASSERTM(0, IPCP_IP_TABLE_N && !(IPCP_IP_TABLE_N & (IPCP_IP_TABLE_N - 1)), "ipcp_ip_table_n must be a power of 2\n");
-  ASSERTM(0, IPCP_CSPT_N && !(IPCP_CSPT_N & (IPCP_CSPT_N - 1)), "ipcp_cspt_n must be a power of 2\n");
   ASSERTM(0, IPCP_PS_HIST >= 1 && IPCP_PS_HIST <= PS_HIST_MAX, "ipcp_ps_hist must be 1 to 16\n");
   ASSERTM(0, IPCP_PTT_N && IPCP_FILTER_N && IPCP_SAMPLE_N, "ipcp needs its tag table, filter and sampling\n");
+
   hwp->hwp_info->enabled = TRUE;
+
   ASSERTM(0, IPCP_TEMPO_SEL <= 63, "ipcp_tempo_sel must be 0 to 63\n");
   ASSERTM(0, IPCP_TEMPO_SEL_RING >= 1 && IPCP_TEMPO_SEL_RING <= 8, "ipcp_tempo_sel_ring must be 1 to 8\n");
   ASSERTM(0, IPCP_TEMPO_SEL_GATE <= 100, "ipcp_tempo_sel_gate must be 0 to 100\n");
-  ASSERTM(0, IPCP_TEMPO_FAR <= 63, "ipcp_tempo_far must be 0 to 63\n");
-  ASSERTM(0, !IPCP_TEMPO_FAR || (IPCP_TEMPO_FAR_RING >= 1 && IPCP_TEMPO_FAR_RING <= TS_RING_MAX), "ipcp_tempo_far_ring must be 1 to 16\n");
   ASSERTM(0, IPCP_PS_ANCHOR <= PS_ANC_MAX && IPCP_PS_ANCHOR_MIN <= 7, "ipcp_ps_anchor is at most 32, ipcp_ps_anchor_min at most 7\n");
   ASSERTM(0, IPCP_PS_ANCHOR_ACC <= 100 && (!IPCP_PS_ANCHOR_ACC || IPCP_PS_ANCHOR), "ipcp_ps_anchor_acc is at most 100 and needs ipcp_ps_anchor\n");
   ASSERTM(0, IPCP_PS_ANCHOR_SHUT <= IPCP_PS_ANCHOR_ACC, "ipcp_ps_anchor_shut is at most ipcp_ps_anchor_acc and needs it\n");
@@ -472,10 +447,7 @@ void pref_ipcp_init(HWP* hwp) {
   ASSERTM(0, IPCP_PS_LA_UP >= 1 && IPCP_PS_LA_UP <= 7, "ipcp_ps_la_up must be 1 to 7\n");
   ASSERTM(0, IPCP_PS_LA_DN >= 1 && IPCP_PS_LA_DN <= 7, "ipcp_ps_la_dn must be 1 to 7\n");
   ASSERTM(0, IPCP_PS_LA_BITS >= 10 && IPCP_PS_LA_BITS <= 24, "ipcp_ps_la_bits must be 10 to 24\n");
-  // the far format, the memo and the run class read the temporal table as 4864 sets of 4 ways, the sweep pointer is 13 bits, ipcp_ps_xpage lets their lines leave the page
-  ASSERTM(0, IPCP_TEMPO && IPCP_TEMPO_FAR && IPCP_TEMPO_N == 19456 && IPCP_TEMPO_WAYS == 4 && IPCP_TEMPO_CONF >= 1 && IPCP_PS_XPAGE,
-          "ipcp needs ipcp_tempo, ipcp_tempo_far, ipcp_tempo_n 19456, ipcp_tempo_ways 4, ipcp_tempo_conf of at least 1 and"
-          " ipcp_ps_xpage 1\n");
+  ASSERTM(0, IPCP_TEMPO_CONF >= 1, "ipcp_tempo_conf must be at least 1\n");
   ASSERTM(0, IPCP_PAM_EXIT_PCT <= 100 && IPCP_PAM_RING >= 1 && IPCP_PAM_RING <= PAM_RING_MAX && IPCP_PAM_PACE >= 1 &&
                  IPCP_PAM_PACE <= 15 && IPCP_PAM_HYST >= 1 && IPCP_PAM_HYST <= 7,
           "ipcp_pam_exit must be at most 100, ipcp_pam_ring 1 to 64, ipcp_pam_pace 1 to 15, ipcp_pam_hyst 1 to 7\n");
@@ -499,13 +471,12 @@ void pref_ipcp_init(HWP* hwp) {
   ipcp.hwp_info = hwp->hwp_info;
   ipcp.dest = pref_hwp_instance_dest(hwp, PREF_TRAIN_LEVEL_DCACHE);
   ipcp.ip = calloc(IPCP_IP_TABLE_N, sizeof(Ipcp_Ip));
-  ipcp.cspt = calloc(IPCP_CSPT_N, sizeof(Ipcp_Cspt));
   ipcp.rst = calloc(IPCP_RST_N, sizeof(Ipcp_Rst));
   ipcp.filter = calloc(IPCP_FILTER_N, sizeof(Addr));
   ipcp.ptt = calloc(IPCP_PTT_N, sizeof(Ipcp_Ptt));
-  ipcp.tempo = calloc(IPCP_TEMPO_N, sizeof(*ipcp.tempo));
-  ipcp.tempo_lru = calloc(IPCP_TEMPO_N / IPCP_TEMPO_WAYS, 1);
-  ipcp.tf_sweep = IPCP_TEMPO_N / IPCP_TEMPO_WAYS;
+  ipcp.tempo = calloc(TEMPO_SETS * TEMPO_WAYS, sizeof(*ipcp.tempo));
+  ipcp.tempo_lru = calloc(TEMPO_SETS, 1);
+  ipcp.tf_sweep = TEMPO_SETS;
   ipcp.sf_order = SIFT_VOTE_ON;
   ipcp.ps_side = calloc(IPCP_PS_SIDE_N, sizeof(*ipcp.ps_side));
 
@@ -516,7 +487,7 @@ void pref_ipcp_init(HWP* hwp) {
 
   // the reset state of the two tables whose invalid code is not all zeroes
   for (uns i = 0; i < IPCP_IP_TABLE_N; i++)
-    ipcp.ip[i].stride = IP_STRIDE_INVALID;
+    ip_drop(&ipcp.ip[i]);
   for (uns i = 0; i < IPCP_PTT_N; i++)
     ipcp.ptt[i].cls = PTT_CLS_INVALID;
 
@@ -549,12 +520,12 @@ static uns16 ptt_tag(Addr line) {
   return (line / IPCP_PTT_N) & ((1 << PTT_TAG_BITS) - 1);
 }
 
-/* TRUE once the sweep of memo mode has cleared the table, the memo then learns and issues */
+/* memo mode learns and issues only behind the sweep that cleared the table */
 static Flag pam_active(void) {
-  return ipcp.pam_on && ipcp.tf_sweep >= IPCP_TEMPO_N / IPCP_TEMPO_WAYS;
+  return ipcp.pam_on && ipcp.tf_sweep >= TEMPO_SETS;
 }
 
-/* TRUE when the prefetch tag of the line is one the memo wrote and no demand has used */
+/* outside a trial memo lines carry CLASS_TEMPO, the memo is then the only temporal issuer */
 static Flag pam_tagged(Addr line) {
   const Ipcp_Ptt* p = &ipcp.ptt[line % IPCP_PTT_N];
   return p->cls == (ipcp.pam_trial ? CLASS_PAMT : CLASS_TEMPO) && p->tag == ptt_tag(line);
@@ -564,25 +535,25 @@ static Flag tempo_run_on(void) {
   return ipcp.tr_on;
 }
 
-/* TRUE once the sweep of run mode has cleared the table, the run class then learns and issues */
+/* run mode learns and issues only behind the sweep that cleared the table */
 static Flag tempo_run_live(void) {
-  return tempo_run_on() && ipcp.tf_sweep >= IPCP_TEMPO_N / IPCP_TEMPO_WAYS;
+  return tempo_run_on() && ipcp.tf_sweep >= TEMPO_SETS;
 }
 
-/* TRUE while the temporal table is in sift format, the top tag bit then types each entry, 0 for run and 1 for sift */
+/* while the sift class is armed the top tag bit types each temporal entry, 0 for run and 1 for sift */
 static Flag sift_fmt(void) {
   return ipcp.sf_armed;
 }
 
-static Flag sift_way_live(const typeof(*ipcp.tempo)* t) {
+/* no valid bit, an entry out of confidence stays live through the non zero first successor tempo_mark sets */
+static Flag tempo_live(const typeof(*ipcp.tempo)* t) {
   return t->conf || t->conf2 || t->next;
 }
 
 static Flag sift_typed(const typeof(*ipcp.tempo)* t) {
-  return sift_way_live(t) && (t->tag & SIFT_TYPE);
+  return tempo_live(t) && (t->tag & SIFT_TYPE);
 }
 
-/* a demand used a temporal line first, on time by a prefetched hit or late by a miss, the sweep counts none */
 static void tempo_run_used(Flag on_time) {
   if (tempo_run_on() && !tempo_run_live())
     return;
@@ -597,11 +568,13 @@ static void tempo_run_used(Flag on_time) {
   }
 }
 
-// a power of two keeps the same residue through unsigned overflow
 static uns sample_next(uns* tick) {
   ++*tick;
+
+  // the tick keeps only the bits of a power of two ipcp_sample_n, its residue equals that of the free running count
   if (!(IPCP_SAMPLE_N & (IPCP_SAMPLE_N - 1)))
     *tick &= IPCP_SAMPLE_N - 1;
+
   return *tick % IPCP_SAMPLE_N;
 }
 
@@ -609,31 +582,53 @@ static uns ps_la(void) {
   return IPCP_PS_LA_HI && ipcp.anc_ok && ipcp.ps_dom >= PS_DOM_ON ? IPCP_PS_LA_HI : IPCP_PS_LOOKAHEAD;
 }
 
-/* no pc is barred, single epochs of a heap walk fall under a cut its long run share is far over */
-static void dbl_epoch(uns acc) {
-  if (acc >= IPCP_DBL_EXIT_PCT) {
-    ipcp.dbl_back = 0;
+static void class_backoff_epoch(uns acc, uns exit_pct, uns* off, uns* back, uns exit_stat) {
+  if (acc >= exit_pct) {
+    *back = 0;
     return;
   }
 
-  ipcp.dbl_off = DBL_OFF << ipcp.dbl_back;
-  ipcp.dbl_back = MIN2(ipcp.dbl_back + 1, DBL_BACK_MAX);
-  STAT_EVENT(0, IPCP_DBL_EXIT);
+  *off = DBL_OFF << *back;
+  *back = MIN2(*back + 1, DBL_BACK_MAX);
+  STAT_EVENT(0, exit_stat);
 }
 
-static void dfar_epoch(uns acc) {
-  if (acc >= IPCP_DFAR_EXIT_PCT) {
-    ipcp.dfar_back = 0;
+static void class_ps_anchor_latch(uns acc) {
+  if (!IPCP_PS_ANCHOR_ACC)
     return;
-  }
 
-  ipcp.dfar_off = DBL_OFF << ipcp.dfar_back;
-  ipcp.dfar_back = MIN2(ipcp.dfar_back + 1, DBL_BACK_MAX);
-  STAT_EVENT(0, IPCP_DFAR_EXIT);
+  Flag good = acc >= IPCP_PS_ANCHOR_ACC;
+  Flag keep = acc >= (IPCP_PS_ANCHOR_SHUT ? IPCP_PS_ANCHOR_SHUT : IPCP_PS_ANCHOR_ACC);
+  Flag was = ipcp.anc_ok;
+  ipcp.anc_ok = was ? keep : good && ipcp.anc_streak;
+  ipcp.anc_streak = good;
+
+  if (ipcp.anc_ok && !was)
+    STAT_EVENT(0, IPCP_PS_ANC_OPEN_EPOCH);
+  if (was && !ipcp.anc_ok)
+    STAT_EVENT(0, IPCP_PS_ANC_SHUT_EPOCH);
+}
+
+static void class_ps_epoch(uns acc) {
+  STAT_EVENT(0, IPCP_PS_EPOCH);
+  if (acc >= 30)
+    STAT_EVENT(0, IPCP_PS_EPOCH_GE30);
+  if (acc >= 40)
+    STAT_EVENT(0, IPCP_PS_EPOCH_GE40);
+  if (acc >= 50)
+    STAT_EVENT(0, IPCP_PS_EPOCH_GE50);
+  if (acc >= 55)
+    STAT_EVENT(0, IPCP_PS_EPOCH_GE55);
+  if (acc >= 60)
+    STAT_EVENT(0, IPCP_PS_EPOCH_GE60);
+
+  class_ps_anchor_latch(acc);
+  if (IPCP_PS_LA_HI && ps_la() == IPCP_PS_LA_HI)
+    STAT_EVENT(0, IPCP_PS_LA_DOM_EPOCH);
 }
 
 static void class_issued(Ipcp_Class c) {
-  // ipcp_ps_la_hi, the counter rises while periodic lines exceed dn over up plus dn of the lines ipcp queues
+  // ps_dom rises while periodic lines exceed ipcp_ps_la_dn over the sum of ipcp_ps_la_up and ipcp_ps_la_dn of the queued lines
   if (IPCP_PS_LA_HI && c == CLASS_PS)
     ipcp.ps_dom = MIN2(ipcp.ps_dom + IPCP_PS_LA_UP, PS_DOM_MAX);
   else if (IPCP_PS_LA_HI)
@@ -647,49 +642,84 @@ static void class_issued(Ipcp_Class c) {
   if (c == CLASS_TEMPO)
     ipcp.mode[c] = acc >= IPCP_TEMPO_ACC ? MODE_FULL : MODE_SAMPLE;
 
-  if (c == CLASS_PS) {
-    STAT_EVENT(0, IPCP_PS_EPOCH);
-    if (acc >= 30)
-      STAT_EVENT(0, IPCP_PS_EPOCH_GE30);
-    if (acc >= 40)
-      STAT_EVENT(0, IPCP_PS_EPOCH_GE40);
-    if (acc >= 50)
-      STAT_EVENT(0, IPCP_PS_EPOCH_GE50);
-    if (acc >= 55)
-      STAT_EVENT(0, IPCP_PS_EPOCH_GE55);
-    if (acc >= 60)
-      STAT_EVENT(0, IPCP_PS_EPOCH_GE60);
-  }
+  if (c == CLASS_PS)
+    class_ps_epoch(acc);
 
-  // ipcp_ps_anchor_acc, two periodic epochs in a row at or over the cut open the anchor, the first one under ipcp_ps_anchor_shut shuts it
-  if (IPCP_PS_ANCHOR_ACC && c == CLASS_PS) {
-    Flag good = acc >= IPCP_PS_ANCHOR_ACC;
-    Flag keep = acc >= (IPCP_PS_ANCHOR_SHUT ? IPCP_PS_ANCHOR_SHUT : IPCP_PS_ANCHOR_ACC);
-    Flag was = ipcp.anc_ok;
-    ipcp.anc_ok = was ? keep : good && ipcp.anc_streak;
-    ipcp.anc_streak = good;
-
-    if (ipcp.anc_ok && !was)
-      STAT_EVENT(0, IPCP_PS_ANC_OPEN_EPOCH);
-    if (was && !ipcp.anc_ok)
-      STAT_EVENT(0, IPCP_PS_ANC_SHUT_EPOCH);
-  }
-
-  if (IPCP_PS_LA_HI && c == CLASS_PS && ps_la() == IPCP_PS_LA_HI)
-    STAT_EVENT(0, IPCP_PS_LA_DOM_EPOCH);
-
-  // the class reads no mode, an epoch whose used share is under ipcp_dbl_exit pauses it
+  // the class reads no mode and bars no pc, an epoch under ipcp_dbl_exit pauses it, single epochs of a heap walk fall under a cut its long run share is far over
   if (c == CLASS_DBL)
-    dbl_epoch(acc);
+    class_backoff_epoch(acc, IPCP_DBL_EXIT_PCT, &ipcp.dbl_off, &ipcp.dbl_back, IPCP_DBL_EXIT);
   if (c == CLASS_DFAR)
-    dfar_epoch(acc);
+    class_backoff_epoch(acc, IPCP_DFAR_EXIT_PCT, &ipcp.dfar_off, &ipcp.dfar_back, IPCP_DFAR_EXIT);
 
   STAT_EVENT(0, IPCP_MODE_FULL + ipcp.mode[c]);
   ipcp.issued[c] = 0;
   ipcp.useful[c] = 0;
 }
 
-/* TRUE when the line had a prefetch tag */
+static void ipcp_feedback_used(const Ipcp_Ptt* p, Ipcp_Ip* owner, Flag charge, Flag pref_hit, Flag miss) {
+  ipcp.useful[p->cls]++;
+  if (charge)
+    owner->g_used = MIN2(owner->g_used + 1, owner->g_issued);
+
+  // the memo is the only temporal issuer while it is active
+  if (pam_active() && p->cls == CLASS_TEMPO) {
+    ipcp.pam_used = MIN2(ipcp.pam_used + 1, PAM_USED_MAX);
+    STAT_EVENT(0, IPCP_PAM_USED);
+    if (miss)
+      STAT_EVENT(0, IPCP_PAM_LATE);
+  }
+  if (ipcp.pam_trial && p->cls == CLASS_PAMT) {
+    ipcp.pt_used = MIN2(ipcp.pt_used + 1, PT_USED_MAX);
+    STAT_EVENT(0, IPCP_PAM_TRIAL_USED);
+    if (miss)
+      STAT_EVENT(0, IPCP_PAM_TRIAL_LATE);
+  }
+  if (ipcp.pam_trial && p->cls == CLASS_TEMPO) {
+    ipcp.pt_tused = MIN2(ipcp.pt_tused + 1, PT_TUSED_MAX);
+    STAT_EVENT(0, IPCP_PAM_TRIAL_TEMPO_USED);
+  }
+
+  if (p->cls == CLASS_TEMPO)
+    tempo_run_used(pref_hit);
+
+  if (p->cls == CLASS_SIFT)
+    ipcp.sf_used = MIN2(ipcp.sf_used + 1, SIFT_WINDOW - 1);
+
+  if (p->cls == CLASS_AFP && p->ip < AFP_N_MAX && ipcp.afp_an[p->ip].valid) {
+    if (LAB4_AFP_OWN)
+      ipcp.afp_use = p->ip;
+    ipcp.afp_an[p->ip].used = MIN2(ipcp.afp_an[p->ip].used + 1, AFP_CNT_MAX);
+    ipcp.afp_an[p->ip].score = MIN2(ipcp.afp_an[p->ip].score + 1, AFP_SCORE_MAX);
+  }
+}
+
+static void ipcp_feedback_redundant(const Ipcp_Ptt* p, Ipcp_Ip* owner, Flag charge) {
+  // a plain hit means the prefetch found the line already cached, so it does not count as issued
+  if (ipcp.issued[p->cls])
+    ipcp.issued[p->cls]--;
+  if (charge && owner->g_issued)
+    owner->g_issued--;
+
+  if (pam_active() && p->cls == CLASS_TEMPO) {
+    ipcp.pam_iss -= ipcp.pam_iss > 0;
+    STAT_EVENT(0, IPCP_PAM_REDUNDANT);
+  }
+  if (ipcp.pam_trial && p->cls == CLASS_PAMT)
+    ipcp.pt_iss -= ipcp.pt_iss > 0;
+
+  if (tempo_run_live() && p->cls == CLASS_TEMPO) {
+    ipcp.tr_iss -= ipcp.tr_iss > 0;
+    STAT_EVENT(0, IPCP_TEMPO_RUN_REDUNDANT);
+  }
+
+  // the sift window measures whether the class names the lines the walk loads, a line a load found cached counts as asked for too
+  if (p->cls == CLASS_SIFT)
+    ipcp.sf_used = MIN2(ipcp.sf_used + 1, SIFT_WINDOW - 1);
+
+  if (p->cls == CLASS_AFP && p->ip < AFP_N_MAX && ipcp.afp_an[p->ip].sent)
+    ipcp.afp_an[p->ip].sent--;
+}
+
 static Flag ipcp_feedback(Addr line_addr, Flag pref_hit, Flag miss) {
   Addr line = line_addr >> LOG2(DCACHE_LINE_SIZE);
   Ipcp_Ptt* p = &ipcp.ptt[line % IPCP_PTT_N];
@@ -698,73 +728,14 @@ static Flag ipcp_feedback(Addr line_addr, Flag pref_hit, Flag miss) {
     return FALSE;
 
   Ipcp_Ip* owner = &ipcp.ip[p->ip];
-  // temporal prefetches are not the own prefetches of the triggering ip, they leave its gate counters alone
+  // the gate counters of an ip count only the classes its own entry trains
   Flag charge = p->cls != CLASS_TEMPO && p->cls != CLASS_SPAT && p->cls != CLASS_DBL && p->cls != CLASS_SIFT &&
                 p->cls != CLASS_DFAR && p->cls != CLASS_AFP && p->cls != CLASS_PAMT;
 
-  if (pref_hit || miss) {
-    ipcp.useful[p->cls]++;
-    if (charge)
-      owner->g_used = MIN2(owner->g_used + 1, owner->g_issued);
-
-    // memo, the memo is the only temporal issuer while it is active
-    if (pam_active() && p->cls == CLASS_TEMPO) {
-      ipcp.pam_used = MIN2(ipcp.pam_used + 1, PAM_USED_MAX);
-      STAT_EVENT(0, IPCP_PAM_USED);
-      if (miss)
-        STAT_EVENT(0, IPCP_PAM_LATE);
-    }
-    if (ipcp.pam_trial && p->cls == CLASS_PAMT) {
-      ipcp.pt_used = MIN2(ipcp.pt_used + 1, PT_USED_MAX);
-      STAT_EVENT(0, IPCP_PAM_TRIAL_USED);
-      if (miss)
-        STAT_EVENT(0, IPCP_PAM_TRIAL_LATE);
-    }
-    if (ipcp.pam_trial && p->cls == CLASS_TEMPO) {
-      ipcp.pt_tused = MIN2(ipcp.pt_tused + 1, PT_TUSED_MAX);
-      STAT_EVENT(0, IPCP_PAM_TRIAL_TEMPO_USED);
-    }
-
-    if (p->cls == CLASS_TEMPO)
-      tempo_run_used(pref_hit);
-
-    // sift class, a line of the open window a load asked for
-    if (p->cls == CLASS_SIFT)
-      ipcp.sf_used = MIN2(ipcp.sf_used + 1, SIFT_WINDOW - 1);
-
-    if (p->cls == CLASS_AFP && p->ip < AFP_N_MAX && ipcp.afp_an[p->ip].valid) {
-      if (LAB4_AFP_OWN)
-        ipcp.afp_use = p->ip;
-      ipcp.afp_an[p->ip].used = MIN2(ipcp.afp_an[p->ip].used + 1, AFP_CNT_MAX);
-      ipcp.afp_an[p->ip].score = MIN2(ipcp.afp_an[p->ip].score + 1, AFP_SCORE_MAX);
-    }
-  } else {
-    // a plain hit means the prefetch found the line already cached, so it does not count as issued
-    if (ipcp.issued[p->cls])
-      ipcp.issued[p->cls]--;
-    if (charge && owner->g_issued)
-      owner->g_issued--;
-
-    if (pam_active() && p->cls == CLASS_TEMPO) {
-      ipcp.pam_iss -= ipcp.pam_iss > 0;
-      STAT_EVENT(0, IPCP_PAM_REDUNDANT);
-    }
-    if (ipcp.pam_trial && p->cls == CLASS_PAMT)
-      ipcp.pt_iss -= ipcp.pt_iss > 0;
-
-    // run mode, the same rule for the count of the run epoch
-    if (tempo_run_live() && p->cls == CLASS_TEMPO) {
-      ipcp.tr_iss -= ipcp.tr_iss > 0;
-      STAT_EVENT(0, IPCP_TEMPO_RUN_REDUNDANT);
-    }
-
-    // sift class, the window measures whether the class names the lines the walk loads, so a line a load found cached counts as asked for too
-    if (p->cls == CLASS_SIFT)
-      ipcp.sf_used = MIN2(ipcp.sf_used + 1, SIFT_WINDOW - 1);
-
-    if (p->cls == CLASS_AFP && p->ip < AFP_N_MAX && ipcp.afp_an[p->ip].sent)
-      ipcp.afp_an[p->ip].sent--;
-  }
+  if (pref_hit || miss)
+    ipcp_feedback_used(p, owner, charge, pref_hit, miss);
+  else
+    ipcp_feedback_redundant(p, owner, charge);
 
   STAT_EVENT(0, pref_hit ? IPCP_USED_L1 : miss ? IPCP_USED_LATE : IPCP_REDUNDANT);
   STAT_EVENT(0, (pref_hit ? IPCP_GS_USED_L1 : miss ? IPCP_GS_USED_LATE : IPCP_GS_REDUNDANT) + 4 * p->cls);
@@ -773,13 +744,13 @@ static Flag ipcp_feedback(Addr line_addr, Flag pref_hit, Flag miss) {
   return TRUE;
 }
 
-// ranks count strictly newer entries, accesses in one cycle keep equal ranks
 static void rst_touch(Ipcp_Rst* r) {
   uns old = r->valid ? r->lru : IPCP_RST_N;
   Flag fresh = ipcp.rst_cycle != cycle_count;
 
   for (uns i = 0; i < IPCP_RST_N; i++) {
     Ipcp_Rst* x = &ipcp.rst[i];
+    // ranks count strictly newer entries, accesses in one cycle keep equal ranks
     if (x != r && x->valid && x->lru <= old && (fresh || x->lru))
       x->lru++;
   }
@@ -792,6 +763,7 @@ static Ipcp_Rst* rst_find(Addr region) {
   for (uns i = 0; i < IPCP_RST_N; i++)
     if (ipcp.rst[i].valid && ipcp.rst[i].region == region)
       return &ipcp.rst[i];
+
   return NULL;
 }
 
@@ -799,34 +771,38 @@ static Flag rst_dense(const Ipcp_Rst* r) {
   return r && r->count >= IPCP_RST_DENSE;
 }
 
-/* returns the stream direction of the region, or 0 when it is not a stream */
+static Ipcp_Rst* rst_alloc(Addr region, uns offset) {
+  Ipcp_Rst* r = &ipcp.rst[0];
+
+  for (uns i = 0; i < IPCP_RST_N; i++) {
+    if (!ipcp.rst[i].valid) {
+      r = &ipcp.rst[i];
+      break;
+    }
+
+    if (ipcp.rst[i].lru > r->lru)
+      r = &ipcp.rst[i];
+  }
+
+  // a region next to a dense one continues its stream before it is dense itself
+  Ipcp_Rst* prev = rst_find(region - 1);
+  Ipcp_Rst* next = rst_find(region + 1);
+  int inherit = rst_dense(prev) && prev->dir_count >= 0 ? 1 : rst_dense(next) && next->dir_count < 0 ? -1 : 0;
+  rst_touch(r);
+  *r = (Ipcp_Rst){.valid = TRUE, .region = region, .last_offset = offset, .tentative = inherit != 0,
+                  .dir_count = inherit};
+  return r;
+}
+
 static int rst_update(Addr line) {
   Addr region = line / REGION_LINES;
   uns offset = line % REGION_LINES;
   Ipcp_Rst* r = rst_find(region);
 
-  if (!r) {
-    r = &ipcp.rst[0];
-    for (uns i = 0; i < IPCP_RST_N; i++) {
-      if (!ipcp.rst[i].valid) {
-        r = &ipcp.rst[i];
-        break;
-      }
-
-      if (ipcp.rst[i].lru > r->lru)
-        r = &ipcp.rst[i];
-    }
-
-    // a region next to a dense one continues its stream before it is dense itself
-    Ipcp_Rst* prev = rst_find(region - 1);
-    Ipcp_Rst* next = rst_find(region + 1);
-    int inherit = rst_dense(prev) && prev->dir_count >= 0 ? 1 : rst_dense(next) && next->dir_count < 0 ? -1 : 0;
+  if (r)
     rst_touch(r);
-    *r = (Ipcp_Rst){.valid = TRUE, .region = region, .last_offset = offset, .tentative = inherit != 0,
-                    .dir_count = inherit};
-  } else {
-    rst_touch(r);
-  }
+  else
+    r = rst_alloc(region, offset);
 
   if (!(r->bits >> offset & 1)) {
     r->bits |= 1ULL << offset;
@@ -847,6 +823,7 @@ static Flag filter_hit(Addr key) {
   for (uns i = 0; i < IPCP_FILTER_N; i++)
     if (ipcp.filter[i] == key)
       return TRUE;
+
   return FALSE;
 }
 
@@ -864,16 +841,18 @@ uns pref_ipcp_queue_pct(void) {
   return 100 * (uns)__builtin_popcountll(ipcp.q_hist) / 64;
 }
 
+#define ISSUE_Q_WINDOW 1024
+#define PS_MATCH_MAX 64
+#define GS_REC_TRAINS 3
+
 /* FALSE stops the prefetches of this access, at a page end or a full queue */
 static Flag issue(Addr trigger, Addr line, Ipcp_Class c) {
-  // the dcache can translate a periodic run into the next page, the other classes stay in theirs, heap levels and their messages lie anywhere
+  // the dcache can translate a periodic run into the next page, heap levels and their messages lie anywhere
   Flag cross = c == CLASS_PS || c == CLASS_TEMPO || c == CLASS_DBL || c == CLASS_SIFT || c == CLASS_DFAR || c == CLASS_AFP ||
                c == CLASS_PAMT;
 
   if (!cross && line / PAGE_LINES != trigger / PAGE_LINES) {
     STAT_EVENT(0, IPCP_PAGE_STOP);
-    if (c == CLASS_DBL)
-      STAT_EVENT(0, IPCP_DBL_PAGE_STOP);
     return FALSE;
   }
 
@@ -886,13 +865,14 @@ static Flag issue(Addr trigger, Addr line, Ipcp_Class c) {
 
   Flag queued = pref_addto_dest_req_queue(0, ipcp.dest, line, ipcp.hwp_info->id);
 
-  // memo ring, sift and afp attempts stay out of the refusal history, the pauses that read it assume class traffic only
+  // the pauses that read the refusal history assume class traffic only
   Flag quiet = ipcp.pam_drain || c == CLASS_SIFT || c == CLASS_AFP;
+
   if (!quiet)
     ipcp.q_hist = ipcp.q_hist << 1 | !queued;
   if (LAB4_HOLE && !quiet) {
     ipcp.q_ref += !queued;
-    if (++ipcp.q_att >= 1024) {
+    if (++ipcp.q_att >= ISSUE_Q_WINDOW) {
       ipcp.q_share = (3 * ipcp.q_share + 100 * ipcp.q_ref / ipcp.q_att) / 4;
       ipcp.q_att = ipcp.q_ref = 0;
     }
@@ -930,7 +910,7 @@ static Flag issue(Addr trigger, Addr line, Ipcp_Class c) {
   class_issued(c);
 
   Ipcp_Ip* owner = &ipcp.ip[ipcp.cur_ip];
-  // temporal, spatial, doubling and sift prefetches are not owned by the entry
+  // the accuracy gate of an ip counts only the classes ipcp_train issues for it
   Flag own = c != CLASS_TEMPO && c != CLASS_SPAT && c != CLASS_DBL && c != CLASS_SIFT && c != CLASS_DFAR &&
              c != CLASS_AFP && c != CLASS_PAMT;
 
@@ -943,16 +923,18 @@ static Flag issue(Addr trigger, Addr line, Ipcp_Class c) {
   return TRUE;
 }
 
-/* keeps a run of step sized prefetches lookahead steps ahead of the access, at most degree new ones per access */
+static int64 ip_low_delta(Addr to, Addr from) {
+  return (int64)((to - from) << (64 - LINE_BITS)) >> (64 - LINE_BITS);
+}
+
 static void issue_run(Ipcp_Ip* e, Addr line, int64 step, uns lookahead, uns degree, Ipcp_Class c) {
-  // the front keeps the low 24 line bits, the distance is their sign extended difference
   if (e->run_step != step) {
     e->run_step = step;
     e->run_front = low_line(line);
   }
 
   int64 k = 1;
-  int64 ahead = (int64)((e->run_front - low_line(line)) << (64 - LINE_BITS)) >> (64 - LINE_BITS);
+  int64 ahead = ip_low_delta(e->run_front, low_line(line));
 
   if (ahead % step == 0 && ahead / step >= 1 && ahead / step <= (int64)lookahead)
     k = ahead / step + 1;
@@ -965,41 +947,38 @@ static void issue_run(Ipcp_Ip* e, Addr line, int64 step, uns lookahead, uns degr
   }
 }
 
-/* the same for a periodic run, whose next deltas repeat the last period, oldest first */
-static void issue_periodic(Ipcp_Ip* e, Addr line, uns degree, uns period, uns lookahead, uns* ahead, Ipcp_Class c) {
-  int64 offset = 0;
-  uns k = 0;
-  uns first = (e->hpos + IPCP_PS_HIST - period) % IPCP_PS_HIST;
+static Flag ps_next_delta(const Ipcp_Ip* e, uns at, int64* offset) {
+  int d = e->hist[at];
 
   // a far stride is kept in the history as a marker, the walk stops at it until it has left the history
-  for (; k < *ahead; k++) {
-    int d = e->hist[(first + k % period) % IPCP_PS_HIST];
-
-    if (d == DELTA_NONE) {
-      STAT_EVENT(0, IPCP_PS_NONE_STOP);
-      return;
-    }
-    offset += d;
+  if (d == DELTA_NONE) {
+    STAT_EVENT(0, IPCP_PS_NONE_STOP);
+    return FALSE;
   }
 
-  for (uns n = 0; n < degree && k < lookahead; k++) {
-    int d = e->hist[(first + k % period) % IPCP_PS_HIST];
+  *offset += d;
+  return TRUE;
+}
 
-    if (d == DELTA_NONE) {
-      STAT_EVENT(0, IPCP_PS_NONE_STOP);
+static void issue_periodic(Ipcp_Ip* e, Addr line, uns degree, uns lookahead, uns* ahead, Ipcp_Class c) {
+  int64 offset = 0;
+  uns k = 0;
+
+  // the next deltas repeat the last period, oldest first
+  for (; k < *ahead; k++)
+    if (!ps_next_delta(e, (e->hpos + k) % IPCP_PS_HIST, &offset))
       return;
-    }
-    offset += d;
+
+  for (uns n = 0; n < degree && k < lookahead; k++) {
+    if (!ps_next_delta(e, (e->hpos + k) % IPCP_PS_HIST, &offset))
+      return;
+
     if (!issue(line, line + offset, c))
       break;
 
     *ahead = k + 1;
     n++;
   }
-}
-
-static uns next_sig(uns sig, int stride) {
-  return ((sig << 1) ^ ((uns)stride & 0x7F)) & (IPCP_CSPT_N - 1);
 }
 
 static void ps_clear(Ipcp_Ip* e) {
@@ -1019,7 +998,6 @@ static void ps_side_touch(typeof(ipcp.ps_side) e) {
   e->lru = 0;
 }
 
-/* finds or claims a history slot for the ip, FALSE when the ip keeps no periodic history this access */
 static Flag ps_side_own(uns ip, Flag want) {
   uns victim = 0;
   for (uns i = 0; i < IPCP_PS_SIDE_N; i++) {
@@ -1043,6 +1021,7 @@ static Flag ps_side_own(uns ip, Flag want) {
     return FALSE;
 
   typeof(ipcp.ps_side) v = &ipcp.ps_side[victim];
+
   if (v->valid)
     ps_clear(&ipcp.ip[v->ip]);
 
@@ -1053,7 +1032,6 @@ static Flag ps_side_own(uns ip, Flag want) {
   return TRUE;
 }
 
-/* ipcp_ps_anchor, drops the fifo entry of an ip table slot */
 static void ps_anchor_free(uns ip) {
   for (uns i = 0; i < IPCP_PS_ANCHOR; i++) {
     if (ipcp.ps_anc[i].valid && ipcp.ps_anc[i].ip == ip) {
@@ -1063,7 +1041,7 @@ static void ps_anchor_free(uns ip) {
   }
 }
 
-/* ipcp_ps_anchor, TRUE for an access the periodic history leaves out, a far stride saves the line it left and the return sets ps_stride to one delta from it */
+/* TRUE for an access the periodic history leaves out, a far stride saves the line it left and the return sets ps_stride to one delta from it */
 static Flag ps_anchor(const Ipcp_Ip* e, Addr before, Addr line, int stride, int* ps_stride) {
   typeof(&ipcp.ps_anc[0]) a = NULL;
   for (uns i = 0; i < IPCP_PS_ANCHOR; i++)
@@ -1082,7 +1060,8 @@ static Flag ps_anchor(const Ipcp_Ip* e, Addr before, Addr line, int stride, int*
   }
 
   if (a) {
-    int back = (int)((int64)((low_line(line) - a->anchor) << (64 - LINE_BITS)) >> (64 - LINE_BITS));
+    int back = (int)ip_low_delta(low_line(line), a->anchor);
+
     if (abs(back) <= DELTA_MAX) {
       *ps_stride = back;
       a->valid = FALSE;
@@ -1095,7 +1074,7 @@ static Flag ps_anchor(const Ipcp_Ip* e, Addr before, Addr line, int stride, int*
       return TRUE;
     }
 
-    // a near stride far from the saved line, the ip moved for good and trains as before
+    // a near stride far from the saved line, the ip moved for good
     a->valid = FALSE;
     STAT_EVENT(0, IPCP_PS_ANC_MOVED);
     return FALSE;
@@ -1104,16 +1083,16 @@ static Flag ps_anchor(const Ipcp_Ip* e, Addr before, Addr line, int stride, int*
   if (!has || abs(stride) <= DELTA_MAX || e->ps_match < IPCP_PS_ANCHOR_MIN)
     return FALSE;
 
-  // the far strides that reach the save, split by gs_rec before the class of this access, whatever the guards are
+  // gs_rec is read before this access sets its class, the count ignores the latch below
   STAT_EVENT(0, IPCP_PS_ANC_OPEN_GS0 + e->gs_rec);
 
-  // a shut latch saves nothing, the far stride trains as it does without the anchor
   if (IPCP_PS_ANCHOR_ACC && !ipcp.anc_ok) {
     STAT_EVENT(0, IPCP_PS_ANC_GATED);
     return FALSE;
   }
 
   typeof(&ipcp.ps_anc[0]) n = &ipcp.ps_anc[ipcp.ps_anc_head];
+
   if (n->valid)
     STAT_EVENT(0, IPCP_PS_ANC_LOST);
   *n = (typeof(*n)){.valid = TRUE, .ip = ipcp.cur_ip, .anchor = before};
@@ -1123,7 +1102,7 @@ static Flag ps_anchor(const Ipcp_Ip* e, Addr before, Addr line, int stride, int*
 }
 
 static int ip_stride(const Ipcp_Ip* e, Addr line) {
-  return (int)((int64)((low_line(line) - e->last_line) << (64 - LINE_BITS)) >> (64 - LINE_BITS));
+  return (int)ip_low_delta(low_line(line), e->last_line);
 }
 
 static uns ip_slot(Addr pc, uns* tag) {
@@ -1131,19 +1110,51 @@ static uns ip_slot(Addr pc, uns* tag) {
   return pc & (IPCP_IP_TABLE_N - 1);
 }
 
-/* NULL when the table does not hold the pc, a read that moves no state */
 static Ipcp_Ip* ip_find(Addr pc) {
   uns tag;
   Ipcp_Ip* e = &ipcp.ip[ip_slot(pc, &tag)];
   return ip_valid(e) && e->tag == tag ? e : NULL;
 }
 
+static void ip_learn_stride(Ipcp_Ip* e, int stride) {
+  if (stride == e->stride) {
+    e->conf = MIN2(e->conf + 1, CONF_MAX);
+  } else if (e->conf > 0) {
+    e->conf--;
+  } else if (abs(stride) <= STRIDE_MAX) {
+    e->stride = stride;
+  }
+}
+
+static void ps_hist_train(Ipcp_Ip* e, int ps_stride) {
+  // a byte stride that is a multiple of 8 bytes repeats its line deltas every 8 accesses, the default ipcp_ps_hist
+  if (e->hcount >= IPCP_PS_HIST) {
+    if (e->hist[e->hpos] == ps_stride && abs(ps_stride) <= DELTA_MAX) {
+      e->ps_match = MIN2(e->ps_match + 1, PS_MATCH_MAX);
+    } else {
+      // one access the core reordered breaks two matches, so a mismatch only halves the confidence
+      e->ps_match /= 2;
+      e->ps_ahead = 0;
+    }
+  }
+
+  e->hist[e->hpos] = abs(ps_stride) <= DELTA_MAX ? ps_stride : DELTA_NONE;
+  e->hpos = (e->hpos + 1) % IPCP_PS_HIST;
+  e->hcount = MIN2(e->hcount + 1, IPCP_PS_HIST);
+}
+
+static Flag ps_hist_constant(const Ipcp_Ip* e) {
+  Flag constant = TRUE;
+  for (uns i = 1; i < IPCP_PS_HIST; i++)
+    constant = constant && e->hist[i] == e->hist[0];
+
+  return constant;
+}
+
 static void ipcp_train(Addr line_addr, Addr load_pc) {
   Flag thr = ipcp_throttled();
   if (LAB4_HOLE_UNTHROTTLE_PCT && lab4_hole_under(LAB4_HOLE_UNTHROTTLE_PCT))
     STAT_EVENT(0, LAB4_HOLE_UNDER_UNTHROTTLE);
-  else if (lab4_hole_band(1))
-    STAT_EVENT(0, LAB4_HOLE_BAND_OPEN);
 
   if (!load_pc)
     return;
@@ -1160,7 +1171,6 @@ static void ipcp_train(Addr line_addr, Addr load_pc) {
   Flag conflict = ip_valid(e) && e->tag != tag;
 
   if (conflict) {
-    // the first access of another pc drops a valid entry, the next access to the slot takes it
     STAT_EVENT(0, IPCP_IP_CONFLICT);
     ip_drop(e);
     return;
@@ -1187,23 +1197,7 @@ static void ipcp_train(Addr line_addr, Addr load_pc) {
   Addr before = e->last_line;
   e->last_line = low_line(line);
 
-  if (stride == e->stride) {
-    e->conf = MIN2(e->conf + 1, CONF_MAX);
-  } else if (e->conf > 0) {
-    e->conf--;
-  } else if (abs(stride) <= STRIDE_MAX) {
-    e->stride = stride;
-  }
-
-  Ipcp_Cspt* t = &ipcp.cspt[e->sig];
-  if (t->delta == stride) {
-    t->conf = MIN2(t->conf + 1, CONF_MAX);
-  } else if (t->conf > 0) {
-    t->conf--;
-  } else {
-    t->delta = stride;
-  }
-  e->sig = next_sig(e->sig, stride);
+  ip_learn_stride(e, stride);
 
   if (IPCP_PS_ANCHOR)
     ps_skip = ps_anchor(e, before, line, stride, &ps_stride);
@@ -1211,22 +1205,8 @@ static void ipcp_train(Addr line_addr, Addr load_pc) {
   // only ips holding a side table slot keep a history, a confident stride or a dense region never claims one
   Flag owns = ps_side_own(ipcp.cur_ip, !dir && e->conf <= 1);
 
-  // a byte stride that is a multiple of 8 bytes repeats its line deltas every 8 accesses, the default ipcp_ps_hist
-  if (owns && !ps_skip && e->hcount >= IPCP_PS_HIST) {
-    if (e->hist[e->hpos] == ps_stride && abs(ps_stride) <= DELTA_MAX) {
-      e->ps_match = MIN2(e->ps_match + 1, 64);
-    } else {
-      // one access the core reordered breaks two matches, so a mismatch only halves the confidence
-      e->ps_match /= 2;
-      e->ps_ahead = 0;
-    }
-  }
-
-  if (owns && !ps_skip) {
-    e->hist[e->hpos] = abs(ps_stride) <= DELTA_MAX ? ps_stride : DELTA_NONE;
-    e->hpos = (e->hpos + 1) % IPCP_PS_HIST;
-    e->hcount = MIN2(e->hcount + 1, IPCP_PS_HIST);
-  }
+  if (owns && !ps_skip)
+    ps_hist_train(e, ps_stride);
 
   if (e->ps_ahead && !ps_skip)
     e->ps_ahead--;
@@ -1235,29 +1215,21 @@ static void ipcp_train(Addr line_addr, Addr load_pc) {
   Flag periodic = IPCP_PS && e->ps_match >= IPCP_PS_CONF && !ps_skip;
 
   // a single repeated delta is a constant stride, the stride class covers it with its own lookahead and accuracy
-  Flag constant = TRUE;
-  for (uns i = 1; i < IPCP_PS_HIST; i++)
-    constant = constant && e->hist[i] == e->hist[0];
-  if (constant)
+  if (ps_hist_constant(e))
     periodic = FALSE;
 
-  Ipcp_Class c = dir                                                                    ? CLASS_GS
-                 : periodic                                                             ? CLASS_PS
-                 : e->conf > 1                                                          ? CLASS_CS
-                 : ipcp.cspt[e->sig].conf >= IPCP_CPLX_CONF && ipcp.cspt[e->sig].delta ? CLASS_CPLX
-                                                                                        : CLASS_NL;
-  if (c == CLASS_NL && !IPCP_NL) {
-    STAT_EVENT(0, IPCP_CLASS_NONE);
+  Ipcp_Class c = dir ? CLASS_GS : periodic ? CLASS_PS : e->conf > 1 ? CLASS_CS : CLASS_NL;
+
+  if (c == CLASS_NL && !IPCP_NL)
     return;
-  }
 
   STAT_EVENT(0, class_stat[c]);
   ipcp.train_class = c;
 
   // an ip that streamed in its last three trains is still sweeping, spatial would fetch its lines ahead of the run
   if (c == CLASS_GS)
-    e->gs_rec = 3;
-  else if ((c == CLASS_NL || c == CLASS_CPLX) && e->gs_rec)
+    e->gs_rec = GS_REC_TRAINS;
+  else if (c == CLASS_NL && e->gs_rec)
     e->gs_rec--;
 
   if (IPCP_IP_GATE && e->g_issued >= GATE_MIN && 100 * e->g_used < IPCP_IP_GATE * e->g_issued &&
@@ -1266,11 +1238,10 @@ static void ipcp_train(Addr line_addr, Addr load_pc) {
     return;
   }
 
-  uns degree = c == CLASS_GS     ? IPCP_GS_DEGREE
-               : c == CLASS_CS   ? IPCP_CS_DEGREE
-               : c == CLASS_CPLX ? IPCP_CPLX_DEGREE
-               : c == CLASS_PS   ? IPCP_PS_DEGREE
-                                 : IPCP_NL_DEGREE;
+  uns degree = c == CLASS_GS   ? IPCP_GS_DEGREE
+               : c == CLASS_CS ? IPCP_CS_DEGREE
+               : c == CLASS_PS ? IPCP_PS_DEGREE
+                               : IPCP_NL_DEGREE;
 
   if (c != CLASS_PS && !ps_skip)
     e->ps_ahead = 0;
@@ -1288,27 +1259,11 @@ static void ipcp_train(Addr line_addr, Addr load_pc) {
     uns la = ps_la();
     if (IPCP_PS_LA_HI)
       STAT_EVENT(0, la == IPCP_PS_LA_HI ? IPCP_PS_LA_HI_CALL : IPCP_PS_LA_LO_CALL);
-    issue_periodic(e, line, degree, IPCP_PS_HIST, la, &e->ps_ahead, CLASS_PS);
+    issue_periodic(e, line, degree, la, &e->ps_ahead, CLASS_PS);
   } else if (c == CLASS_GS) {
     issue_run(e, line, dir, IPCP_GS_LOOKAHEAD, degree, c);
   } else if (c == CLASS_CS) {
     issue_run(e, line, e->stride, IPCP_CS_LOOKAHEAD, degree, c);
-  } else if (c == CLASS_CPLX) {
-    uns sig = e->sig;
-    Addr target = line;
-
-    for (uns k = 0; k < degree; k++) {
-      Ipcp_Cspt* p = &ipcp.cspt[sig];
-      if (p->conf < IPCP_CPLX_CONF || !p->delta)
-        break;
-
-      int delta = p->delta;
-      target += delta;
-      if (!issue(line, target, c))
-        break;
-
-      sig = next_sig(sig, delta);
-    }
   } else {
     for (uns k = 1; k <= degree; k++)
       if (!issue(line, line + k, c))
@@ -1316,66 +1271,15 @@ static void ipcp_train(Addr line_addr, Addr load_pc) {
   }
 }
 
-/* TRUE while the table is in the packed far format, far mode never ends */
-static Flag tempo_packed(void) {
-  return ipcp.tf_far;
-}
-
-/* the third successor exists in a compact far entry only */
-static Addr* tempo_succ(typeof(ipcp.tempo) t, uns j) {
-  return j == 0 ? &t->next : j == 1 ? &t->next2 : &t->next3;
-}
-
-static uns* tempo_conf(typeof(ipcp.tempo) t, uns j) {
-  return j == 0 ? &t->conf : j == 1 ? &t->conf2 : &t->conf3;
-}
-
-/* the third confidence is 0 outside far mode */
 static uns tempo_cmax(const typeof(*ipcp.tempo)* t) {
-  return MAX2(MAX2(t->conf, t->conf2), t->conf3);
+  return MAX2(t->conf, t->conf2);
 }
 
-/* the line distance from a far key to an event, both as tempo_prev keeps them */
-static int64 tempo_pack_delta(Addr key, Addr kept) {
-  return (int64)((kept - key) << (64 - KEPT_BITS)) >> (64 - KEPT_BITS);
-}
-
-/* the bits an entry in the format of the open far key stores for an event that fits it */
-static Addr tempo_pack_code(Addr key, Addr kept) {
-  if (ipcp.tf_wide) {
-    ASSERTU(0, kept >> TP_WIDE_BITS == key >> TP_WIDE_BITS);
-    return kept & ((1ULL << TP_WIDE_BITS) - 1);
-  }
-
-  int64 d = tempo_pack_delta(key, kept);
-  ASSERTU(0, d >= -(1LL << (TP_DELTA_BITS - 1)) && d < 1LL << (TP_DELTA_BITS - 1));
-  return (Addr)d & ((1ULL << TP_DELTA_BITS) - 1);
-}
-
-/* the line successor j of the far entry of key cur stands for */
-static Addr tempo_pack_target(typeof(ipcp.tempo) t, Addr cur, uns j) {
-  Addr code = *tempo_succ(t, j);
-  if (t->wide) {
-    ASSERTU(0, j < 2 && code >> TP_WIDE_BITS == 0);
-    return (cur & ~((1ULL << TP_WIDE_BITS) - 1)) | code;
-  }
-
-  ASSERTU(0, code >> TP_DELTA_BITS == 0);
-  return cur + (Addr)(((int64)code ^ (1LL << (TP_DELTA_BITS - 1))) - (1LL << (TP_DELTA_BITS - 1)));
-}
-
-/* no valid bit, an entry out of confidence stays live through the non zero first successor tempo_mark sets */
-static Flag tempo_live(const typeof(*ipcp.tempo)* t) {
-  if (tempo_packed())
-    return t->wide || t->conf || t->conf2 || t->conf3 || t->next || t->next2 || t->next3;
-  return t->conf || t->conf2 || t->next;
-}
-
-/* called after a confidence decrement, marks an entry that ran out of confidence as still live */
 static void tempo_mark(typeof(ipcp.tempo) t) {
-  if (t->conf || t->conf2 || t->conf3 || t->wide)
+  if (t->conf || t->conf2)
     return;
 
+  // every confidence is 0 here, so next is free to hold the mark tempo_live reads
   t->next = 1;
   STAT_EVENT(0, LAB4_VENC_TEMPO_MARK);
 }
@@ -1383,22 +1287,20 @@ static void tempo_mark(typeof(ipcp.tempo) t) {
 static typeof(ipcp.tempo) tempo_find(Addr line, uns* set, uns* tag) {
   uns64 h = line * 0x9E3779B97F4A7C15ULL;
   *tag = (uns)(h >> 50) & 0x7FF;
+
   // sift class, the general and run entries are type 0 while the class is armed
   if (sift_fmt())
     *tag &= SIFT_TYPE - 1;
-  *set = (h >> 20) % (IPCP_TEMPO_N / IPCP_TEMPO_WAYS);
+
+  *set = (h >> 20) % TEMPO_SETS;
 
   if (pam_lent(*set)) {
     STAT_EVENT(0, IPCP_PAM_TRIAL_LENT_MISS);
     return NULL;
   }
 
-  // in far mode a set the flush sweep has not reached still holds entries of the old format
-  if (tempo_packed() && *set >= ipcp.tf_sweep)
-    return NULL;
-
-  for (uns w = 0; w < IPCP_TEMPO_WAYS; w++) {
-    typeof(ipcp.tempo) t = &ipcp.tempo[*set * IPCP_TEMPO_WAYS + w];
+  for (uns w = 0; w < TEMPO_WAYS; w++) {
+    typeof(ipcp.tempo) t = &ipcp.tempo[*set * TEMPO_WAYS + w];
     if (tempo_live(t) && t->tag == *tag) {
       ipcp.tempo_lru[*set] = w;
       return t;
@@ -1408,56 +1310,58 @@ static typeof(ipcp.tempo) tempo_find(Addr line, uns* set, uns* tag) {
   return NULL;
 }
 
-/* used in place of a replacement or a learn */
 static void tempo_weaken(typeof(ipcp.tempo) t) {
   if (t->conf)
     t->conf--;
   if (t->conf2)
     t->conf2--;
-  if (t->conf3)
-    t->conf3--;
 
   tempo_mark(t);
 }
 
-/* k picks the successor, 0 the next miss, 1 the one after, 2 the third of a compact far entry, TRUE when it replaced a live way */
+static uns tempo_victim(typeof(ipcp.tempo) a, uns set) {
+  uns w = 0;
+  Flag fmt = sift_fmt();
+
+  // sift class, a way holding a sift entry is not for this class to take or weaken
+  while (fmt && w < TEMPO_WAYS && sift_typed(&a[w]))
+    w++;
+
+  for (uns i = w + 1; i < TEMPO_WAYS; i++) {
+    if (fmt && sift_typed(&a[i]))
+      continue;
+
+    uns ci = tempo_live(&a[i]) ? tempo_cmax(&a[i]) + 1 : 0;
+    uns cw = tempo_live(&a[w]) ? tempo_cmax(&a[w]) + 1 : 0;
+
+    // an invalid way first, then the weakest, a tie between valid ways goes to one other than the last used
+    if (ci < cw || (ci == cw && cw && w == ipcp.tempo_lru[set]))
+      w = i;
+  }
+
+  return w;
+}
+
+/* TRUE only when the learn replaced a live way, not when it learned */
 static Flag tempo_learn(Addr src, Addr line, uns k) {
   uns set, tag;
   Flag repl = FALSE;
-  Flag pack = tempo_packed();
   typeof(ipcp.tempo) t = tempo_find(src, &set, &tag);
-  typeof(ipcp.tempo) a = &ipcp.tempo[set * IPCP_TEMPO_WAYS];
+  typeof(ipcp.tempo) a = &ipcp.tempo[set * TEMPO_WAYS];
 
-  if (pack && set >= ipcp.tf_sweep)
-    return FALSE;
   if (pam_lent(set))
     return FALSE;
 
   if (!t) {
-    // an invalid way first, then the weakest, a tie between valid ways goes to one other than the last used
-    uns w = 0;
-    // sift class, a way holding a sift entry is not this class to take or weaken, a set of four sift entries learns nothing
-    Flag fmt = sift_fmt();
-    while (fmt && w < IPCP_TEMPO_WAYS && sift_typed(&a[w]))
-      w++;
-    if (w == IPCP_TEMPO_WAYS) {
+    uns w = tempo_victim(a, set);
+
+    if (w == TEMPO_WAYS) {
       STAT_EVENT(0, IPCP_SIFT_RUN_FULL);
       return FALSE;
     }
 
-    for (uns i = w + 1; i < IPCP_TEMPO_WAYS; i++) {
-      if (fmt && sift_typed(&a[i]))
-        continue;
-
-      uns ci = tempo_live(&a[i]) ? tempo_cmax(&a[i]) + 1 : 0;
-      uns cw = tempo_live(&a[w]) ? tempo_cmax(&a[w]) + 1 : 0;
-
-      if (ci < cw || (ci == cw && cw && w == ipcp.tempo_lru[set]))
-        w = i;
-    }
-
     // a confident entry survives one conflicting pair, as the ip table does
-    if (IPCP_TEMPO_WAYS > 1 && tempo_live(&a[w]) && tempo_cmax(&a[w]) > 0) {
+    if (tempo_live(&a[w]) && tempo_cmax(&a[w]) > 0) {
       tempo_weaken(&a[w]);
       return FALSE;
     }
@@ -1466,26 +1370,12 @@ static Flag tempo_learn(Addr src, Addr line, uns k) {
     repl = tempo_live(t);
     if (repl)
       STAT_EVENT(0, IPCP_TEMPO_REPL);
-    *t = (typeof(*t)){.tag = tag, .wide = pack && ipcp.tf_wide};
+    *t = (typeof(*t)){.tag = tag};
   }
 
   Addr code = low_line(line);
-  if (pack) {
-    // an entry of the other format is rewritten by a first successor once it is out of confidence, else it is weakened
-    if (t->wide != ipcp.tf_wide) {
-      if (k || tempo_cmax(t)) {
-        tempo_weaken(t);
-        STAT_EVENT(0, IPCP_TEMPO_FAR_PACK_CONFLICT);
-        return FALSE;
-      }
-      *t = (typeof(*t)){.tag = tag, .wide = ipcp.tf_wide};
-    }
-
-    code = tempo_pack_code(src, line);
-  }
-
-  Addr* nx = tempo_succ(t, k);
-  uns* cf = tempo_conf(t, k);
+  Addr* nx = k ? &t->next2 : &t->next;
+  uns* cf = k ? &t->conf2 : &t->conf;
 
   if (*cf && *nx == code) {
     *cf = MIN2(*cf + 1, CONF_MAX);
@@ -1501,34 +1391,27 @@ static Flag tempo_learn(Addr src, Addr line, uns k) {
   return repl;
 }
 
-/* TRUE while ipcp_tempo_sel leaves events near a recent event out of the table */
 static Flag tempo_sel_on(void) {
-  return IPCP_TEMPO_SEL && (!IPCP_TEMPO_SEL_GATE || ipcp.ts_on);
+  return !IPCP_TEMPO_SEL_GATE || ipcp.ts_on;
 }
 
-/* ipcp_tempo_sel, TRUE when the temporal class drops this event, a repeat of the newest event or one near a recent event */
+/* a call that is not a repeat advances the ring, so one call per event */
 static Flag tempo_sel_skip(Addr line) {
   uns low = low_line(line);
+
   // the hooks fire several times per missing line, a left out line never reaches tempo_prev, so its repeats stop here
   if (low && low == ipcp.ts_ring[ipcp.ts_head])
     return TRUE;
 
-  uns dist = ipcp.tf_far ? IPCP_TEMPO_FAR : IPCP_TEMPO_SEL;
-  uns ring = ipcp.tf_far ? IPCP_TEMPO_FAR_RING : IPCP_TEMPO_SEL_RING;
   Flag adj = FALSE;
-  for (uns i = 0; i < ring; i++) {
+
+  for (uns i = 0; i < IPCP_TEMPO_SEL_RING; i++) {
     int d = (int)((int64)((uns64)(low - ipcp.ts_ring[i]) << (64 - LINE_BITS)) >> (64 - LINE_BITS));
-    adj = adj || (ipcp.ts_ring[i] && abs(d) <= (int)dist);
+    adj = adj || (ipcp.ts_ring[i] && abs(d) <= (int)IPCP_TEMPO_SEL);
   }
 
-  ipcp.ts_head = (ipcp.ts_head + 1) % ring;
+  ipcp.ts_head = (ipcp.ts_head + 1) % IPCP_TEMPO_SEL_RING;
   ipcp.ts_ring[ipcp.ts_head] = low;
-
-  // far mode leaves every near event out, the gate and its window stay as they were
-  if (ipcp.tf_far) {
-    STAT_EVENT(0, IPCP_TEMPO_FAR_EVENTS);
-    return adj;
-  }
 
   STAT_EVENT(0, IPCP_TEMPO_SEL_EVENTS);
   if (adj)
@@ -1549,20 +1432,8 @@ static Flag tempo_sel_skip(Addr line) {
   return TRUE;
 }
 
-static void tempo_far_start(void) {
-  for (uns i = 0; i < TS_RING_MAX; i++)
-    ipcp.ts_ring[i] = 0;
-
-  ipcp.ts_head = 0;
-  ipcp.tempo_prev = ipcp.tempo_prev2 = 0;
-  ipcp.tf_phase = 0;
-  ipcp.tf_wide = FALSE;
-  ipcp.tf_sweep = 0;
-}
-
-/* a general epoch closed without far mode, TR_STREAK passing epochs in a row enter run mode */
+/* an epoch passes when the general class replaces entries at a high rate, its lines go unused and a run was seen */
 static void tempo_run_gate(void) {
-  uns streak = TR_STREAK;
   Flag low = 100 * ipcp.tr_use < IPCP_TEMPO_RUN_CUT * ipcp.tf_repl;
   Flag pres = 100 * ipcp.tf_repl >= IPCP_TEMPO_RUN_PRES * ipcp.tf_learn;
   // a class starting on an empty table queues few lines at first, their used share says nothing
@@ -1592,10 +1463,8 @@ static void tempo_run_gate(void) {
   }
   if (pass)
     STAT_EVENT(0, IPCP_TEMPO_RUN_EPOCH_PASS);
-  if (ipcp.tr_on)
-    STAT_EVENT(0, IPCP_TEMPO_RUN_EPOCH_IN);
 
-  ipcp.tr_streak = pass ? MIN2(ipcp.tr_streak + 1, streak) : 0;
+  ipcp.tr_streak = pass ? MIN2(ipcp.tr_streak + 1, TR_STREAK) : 0;
   ipcp.tr_use = ipcp.tr_iss = ipcp.tr_used = 0;
   ipcp.tr_fed = FALSE;
 
@@ -1604,7 +1473,8 @@ static void tempo_run_gate(void) {
     STAT_EVENT(0, IPCP_TEMPO_RUN_EPOCH_OUT);
     return;
   }
-  if (ipcp.tr_streak < streak || ipcp.tr_done || ipcp.tr_on)
+
+  if (ipcp.tr_streak < TR_STREAK || ipcp.tr_done)
     return;
 
   STAT_EVENT(0, IPCP_TEMPO_RUN_ENTER);
@@ -1616,12 +1486,13 @@ static void tempo_run_gate(void) {
   ipcp.tf_sweep = 0;
 }
 
-/* ipcp_tempo_far, a kept event outside far mode, only a memo trial enters far mode */
-static void tempo_far_event(void) {
+/* closes the general epoch the run gate reads */
+static void tempo_epoch_event(void) {
   if (++ipcp.tf_ev < TF_EPOCH)
     return;
 
-  STAT_EVENT(0, IPCP_TEMPO_FAR_EPOCH);
+  STAT_EVENT(0, IPCP_TEMPO_EPOCH);
+
   // the run mode gate reads the epoch counters before they clear, a memo trial holds it
   if (ipcp.pam_trial) {
     STAT_EVENT(0, IPCP_PAM_TRIAL_RUN_HELD);
@@ -1634,47 +1505,40 @@ static void tempo_far_event(void) {
   ipcp.tf_ev = ipcp.tf_learn = ipcp.tf_repl = 0;
 }
 
-/* a table with no valid bit has no flash clear, so each kept far mode event clears one inherited set */
-static void tempo_far_sweep(void) {
-  typeof(ipcp.tempo) a = &ipcp.tempo[ipcp.tf_sweep * IPCP_TEMPO_WAYS];
-  for (uns w = 0; w < IPCP_TEMPO_WAYS; w++) {
-    // an all zero entry is dead
+/* a table with no valid bit has no flash clear, so each temporal event clears one set */
+static void tempo_sweep(void) {
+  typeof(ipcp.tempo) a = &ipcp.tempo[ipcp.tf_sweep * TEMPO_WAYS];
+
+  for (uns w = 0; w < TEMPO_WAYS; w++)
     a[w] = (typeof(a[w])){0};
-  }
 
   ipcp.tempo_lru[ipcp.tf_sweep] = 0;
   ipcp.tf_sweep++;
-  STAT_EVENT(0, IPCP_TEMPO_FAR_SWEEP);
+  STAT_EVENT(0, IPCP_TEMPO_SWEEP);
 }
 
-/* tempo_learn, counted for the open epoch of ipcp_tempo_far */
-static void tempo_far_learn(Addr src, Addr line, uns k) {
+/* a learn of the general class, the run gate reads the counts */
+static void tempo_gate_learn(Addr src, Addr line, uns k) {
   Flag repl = tempo_learn(src, line, k);
-  if (IPCP_TEMPO_FAR && !ipcp.tf_far) {
-    ipcp.tf_learn++;
-    ipcp.tf_repl += repl;
-  }
+  ipcp.tf_learn++;
+  ipcp.tf_repl += repl;
 }
 
-/* issue for the temporal class, counted for the open epoch of ipcp_tempo_far, a filtered line counts as issue returns TRUE for it */
 static Flag tempo_issue(Addr trigger, Addr line) {
-  // the run gate counts only new lines the general class queues, run mode counts its own
-  Flag fresh = !ipcp.tf_far && !tempo_run_on() && !filter_hit(low_line(line));
+  // issue returns TRUE for a line the filter holds, the run gate counts only new lines of the general class, run mode counts its own
+  Flag fresh = !tempo_run_on() && !filter_hit(low_line(line));
   Flag ok = issue(trigger, line, CLASS_TEMPO);
 
   if (ok && fresh)
     ipcp.tr_iss = MIN2(ipcp.tr_iss + 1, TR_CNT_MAX);
   if (!ok)
     STAT_EVENT(0, IPCP_TEMPO_QF);
-  if (ok && ipcp.tf_far)
-    STAT_EVENT(0, IPCP_TEMPO_FAR_ISSUED);
 
   return ok;
 }
 
 static void sift_disarm(Flag own);
 
-/* an idle epoch ends run mode for good, a poor one leaves it for TR_OUT general epochs the first time and for good the second */
 static void tempo_run_epoch(void) {
   Flag idle = ipcp.tr_iss < TR_IDLE;
   Flag poor = 100 * ipcp.tr_used < IPCP_TEMPO_RUN_EXIT_PCT * ipcp.tr_iss;
@@ -1687,7 +1551,7 @@ static void tempo_run_epoch(void) {
   STAT_EVENT(0, idle ? IPCP_TEMPO_RUN_EXIT_IDLE : IPCP_TEMPO_RUN_EXIT_ACC);
   ipcp.tr_on = FALSE;
 
-  // sift class, the class leaves with run mode, general training waits for the sweep that clears its entries
+  // the sift class leaves with run mode, FALSE makes general training wait for the sweep that clears its entries
   if (ipcp.sf_armed)
     sift_disarm(FALSE);
 
@@ -1706,16 +1570,20 @@ static void tempo_run_epoch(void) {
   ipcp.tempo_prev = ipcp.tempo_prev2 = 0;
 }
 
-/* one lookup and no walk, the class mode and the throttle are not read since the run epoch judges the class */
+static Addr tempo_pair_target(Addr cur, Addr low) {
+  return (cur & ~((1ULL << LINE_BITS) - 1)) | low;
+}
+
+/* the class mode and the throttle are not read, the run epoch judges the class */
 static void tempo_run_issue(Addr line, Addr load_pc) {
   uns set, tag, ip_tag;
   typeof(ipcp.tempo) t = tempo_find(line, &set, &tag);
+
   if (!t)
     return;
 
   STAT_EVENT(0, IPCP_TEMPO_RUN_HIT);
-  Addr high = line & ~((1ULL << LINE_BITS) - 1);
-  Addr succ[2] = {high | t->next2, high | t->next};
+  Addr succ[2] = {tempo_pair_target(line, t->next2), tempo_pair_target(line, t->next)};
   uns conf[2] = {t->conf2, t->conf};
   ipcp.cur_ip = ip_slot(load_pc, &ip_tag);
 
@@ -1724,7 +1592,7 @@ static void tempo_run_issue(Addr line, Addr load_pc) {
       continue;
 
     STAT_EVENT(0, IPCP_TEMPO_RUN_PRED);
-    // a line the filter holds was queued a moment ago, issue() takes it without a second request
+    // issue() returns TRUE for a line the filter holds without a second request, such a line is not counted
     Flag fresh = !filter_hit(low_line(succ[j]));
     if (!tempo_issue(line, succ[j])) {
       STAT_EVENT(0, IPCP_TEMPO_RUN_QF);
@@ -1740,25 +1608,39 @@ static void tempo_run_issue(Addr line, Addr load_pc) {
   }
 }
 
-/* an entry keeps only the low line bits of its targets, so a pair across two windows of the high bits is not written */
-static void tempo_run_learn(Addr src, Addr kept, uns k, Flag live) {
-  if (src >> LINE_BITS != kept >> LINE_BITS) {
+static void tempo_run_learn(Addr src, Addr line, uns k, Flag live) {
+  // an entry keeps only the low line bits of its targets, so a pair across two windows of the high bits is not written
+  if (src >> LINE_BITS != line >> LINE_BITS) {
     STAT_EVENT(0, IPCP_TEMPO_RUN_WINDOW);
     return;
   }
 
   STAT_EVENT(0, IPCP_TEMPO_RUN_LEARN);
-  if (live && tempo_learn(src, kept, k))
+  if (live && tempo_learn(src, line, k))
     STAT_EVENT(0, IPCP_TEMPO_RUN_REPL);
+}
+
+static void tempo_run_push(Addr line, Addr load_pc) {
+  uns hash = ((load_pc >> 6) ^ (load_pc >> 22) ^ (load_pc >> 38)) & 0xFFFF;
+
+  if (ipcp.tr_len && hash == ipcp.tr_pc) {
+    ipcp.tr_len = MIN2(ipcp.tr_len + 1, TR_LEN_MAX);
+  } else {
+    ipcp.tr_len = 1;
+    ipcp.tr_pc = hash;
+  }
+
+  for (uns i = TR_RING - 1; i > 0; i--)
+    ipcp.tr_ring[i] = ipcp.tr_ring[i - 1];
+  ipcp.tr_ring[0] = line;
 }
 
 /* outside run mode an event only moves the run register and feeds the gate */
 static void tempo_run_event(Addr line, Addr load_pc) {
   Flag live = tempo_run_live();
-  Addr kept = line;
   STAT_EVENT(0, ipcp.tr_on ? IPCP_TEMPO_RUN_EVENT : IPCP_TEMPO_RUN_PRE_EVENT);
 
-  // a class that queues 4095 lines before its events are through is judged on those, a wrong one is out early
+  // a full queued count closes the epoch before its events are through, so a wrong class is out early
   if (live && (++ipcp.tr_ev >> IPCP_TEMPO_RUN_EP || ipcp.tr_iss >= TR_CNT_MAX)) {
     tempo_run_epoch();
     if (!ipcp.tr_on)
@@ -1772,24 +1654,14 @@ static void tempo_run_event(Addr line, Addr load_pc) {
   }
 
   // the hooks repeat a missing line per waiting load
-  if (ipcp.tr_len && kept == ipcp.tr_ring[0])
+  if (ipcp.tr_len && line == ipcp.tr_ring[0])
     return;
 
   STAT_EVENT(0, ipcp.tr_on ? IPCP_TEMPO_RUN_RUN_EVENT : IPCP_TEMPO_RUN_PRE_RUN_EVENT);
   if (live)
     tempo_run_issue(line, load_pc);
 
-  uns hash = ((load_pc >> 6) ^ (load_pc >> 22) ^ (load_pc >> 38)) & 0xFFFF;
-  if (ipcp.tr_len && hash == ipcp.tr_pc) {
-    ipcp.tr_len = MIN2(ipcp.tr_len + 1, TR_LEN_MAX);
-  } else {
-    ipcp.tr_len = 1;
-    ipcp.tr_pc = hash;
-  }
-
-  for (uns i = TR_RING - 1; i > 0; i--)
-    ipcp.tr_ring[i] = ipcp.tr_ring[i - 1];
-  ipcp.tr_ring[0] = kept;
+  tempo_run_push(line, load_pc);
   if (ipcp.tr_len < IPCP_TEMPO_RUN_K)
     return;
 
@@ -1805,180 +1677,23 @@ static void tempo_run_event(Addr line, Addr load_pc) {
     for (uns j = IPCP_TEMPO_RUN_K - 1; j > 0; j--)
       tempo_run_learn(ipcp.tr_ring[j], ipcp.tr_ring[j - 1], 0, live);
   } else {
-    tempo_run_learn(ipcp.tr_ring[1], kept, 0, live);
+    tempo_run_learn(ipcp.tr_ring[1], line, 0, live);
   }
   if (ipcp.tr_len > TR_FAR)
-    tempo_run_learn(ipcp.tr_ring[TR_FAR], kept, 1, live);
+    tempo_run_learn(ipcp.tr_ring[TR_FAR], line, 1, live);
 }
 
-/* the first successor of a key picks the entry format, an event the format cannot hold is not learned */
-static void tempo_pack_key(Addr line, Addr kept, Flag known) {
-  if (!ipcp.tempo_prev) {
-    ipcp.tempo_prev = kept;
-    ipcp.tf_phase = 0;
-    STAT_EVENT(0, IPCP_TEMPO_FAR_ALIGN_KEY);
-    return;
-  }
-
-  int64 d = tempo_pack_delta(ipcp.tempo_prev, kept);
-  Flag compact = d >= -(1LL << (TP_DELTA_BITS - 1)) && d < 1LL << (TP_DELTA_BITS - 1);
-
-  if (!ipcp.tf_phase) {
-    ipcp.tf_wide = !compact;
-    STAT_EVENT(0, compact ? IPCP_TEMPO_FAR_PACK_COMPACT : IPCP_TEMPO_FAR_PACK_WIDE);
-  }
-
-  if (ipcp.tf_wide ? kept >> TP_WIDE_BITS == ipcp.tempo_prev >> TP_WIDE_BITS : compact)
-    tempo_far_learn(ipcp.tempo_prev, line, ipcp.tf_phase);
-  else
-    STAT_EVENT(0, IPCP_TEMPO_FAR_PACK_MISFIT);
-
-  // the last successor of the format is the next key, so is an event an earlier walk made a key
-  Flag last = ipcp.tf_phase == (ipcp.tf_wide ? 1 : 2);
-  if (!last && !known) {
-    ipcp.tf_phase++;
-    return;
-  }
-  if (!last)
-    STAT_EVENT(0, IPCP_TEMPO_FAR_RESYNC);
-  ipcp.tempo_prev = kept;
-  ipcp.tf_phase = 0;
-  STAT_EVENT(0, IPCP_TEMPO_FAR_ALIGN_KEY);
-}
-
-/* a step issues every confident successor of a key and goes on from the last one, which is the next key */
-static void tempo_pack_walk(Addr line, Flag known, uns degree, uns need) {
-  uns set, tag;
-  Addr cur = line;
-
-  if (known) {
-    STAT_EVENT(0, IPCP_TEMPO_FAR_ALIGN_WALK_KEY);
-  } else {
-    typeof(ipcp.tempo) o = tempo_find(ipcp.tempo_prev, &set, &tag);
-    uns last = o && o->wide ? 1 : 2;
-    if (!o || *tempo_conf(o, last) < need)
-      return;
-    cur = tempo_pack_target(o, ipcp.tempo_prev, last);
-    STAT_EVENT(0, IPCP_TEMPO_FAR_ALIGN_WALK_NEXT);
-  }
-
-  for (uns k = 0; k < degree; k++) {
-    typeof(ipcp.tempo) t = tempo_find(cur, &set, &tag);
-    if (!t)
-      break;
-
-    uns last = t->wide ? 1 : 2;
-    Flag go = TRUE;
-
-    for (uns j = 0; go && j <= last; j++) {
-      uns c = *tempo_conf(t, j);
-      if (c < need) {
-        go = j < last;
-        continue;
-      }
-
-      Addr target = tempo_pack_target(t, cur, j);
-      if (target != line) {
-        go = tempo_issue(line, target);
-        if (go && j == 2)
-          STAT_EVENT(0, IPCP_TEMPO_FAR_PACK_ISSUED3);
-      }
-      if (j == last)
-        cur = target;
-    }
-
-    if (!go)
-      break;
-  }
-}
-
-/* every second or third far event is a key holding the events after it, so a line is in one entry and not three */
-static void tempo_align(Addr line, Addr kept, Addr load_pc, Flag thr) {
-  uns set, tag;
-  Flag known = tempo_find(line, &set, &tag) != NULL;
-  tempo_pack_key(line, kept, known);
-
-  if (thr && ipcp.mode[CLASS_TEMPO] == MODE_SAMPLE && sample_next(&ipcp.sample_tick[CLASS_TEMPO]))
-    return;
-
-  uns degree = thr && ipcp.mode[CLASS_TEMPO] != MODE_FULL ? 1 : IPCP_TEMPO_DEGREE;
-  uns ip_tag;
-  ipcp.cur_ip = ip_slot(load_pc, &ip_tag);
-  tempo_pack_walk(line, known, degree, IPCP_TEMPO_CONF);
-}
-
-/* the temporal class, a set associative table from a miss line to the two misses that followed it, 2 bit confidences */
-static void ipcp_tempo(Addr line_addr, Addr load_pc) {
-  Flag thr = ipcp_throttled();
-  Addr line = line_addr >> LOG2(DCACHE_LINE_SIZE);
-  STAT_EVENT(0, IPCP_TEMPO_CALL_GS + ipcp.train_class);
-
-  // sift class, outside run and far mode only this moves the sweep, so the general class reads no entry of the other format
-  if (ipcp.sf_flush) {
-    if (ipcp.tf_sweep < IPCP_TEMPO_N / IPCP_TEMPO_WAYS) {
-      tempo_far_sweep();
-      STAT_EVENT(0, IPCP_SIFT_FLUSH_EVENT);
-      return;
-    }
-    ipcp.sf_flush = FALSE;
-  }
-
-  // memo, memo mode learns and issues no far chain, an event only moves the sweep that clears the table for the memo
-  if (ipcp.pam_on) {
-    if (ipcp.tf_sweep < IPCP_TEMPO_N / IPCP_TEMPO_WAYS)
-      tempo_far_sweep();
-    return;
-  }
-
-  // run mode takes every event, the general class below is off and no general epoch runs
-  if (!ipcp.tf_far) {
-    Flag run = tempo_run_on();
-    if (run && ipcp.tf_sweep < IPCP_TEMPO_N / IPCP_TEMPO_WAYS) {
-      tempo_far_sweep();
-      STAT_EVENT(0, IPCP_TEMPO_RUN_SWEEP_EVENT);
-    } else {
-      tempo_run_event(line, load_pc);
-    }
-    if (run)
-      return;
-  }
-
-  Addr kept = line; /* the line as tempo_prev stores it */
-  // far mode keeps its open key for two or three events, the ring head test below drops the repeats
-  Flag align = ipcp.tf_far;
-  if (!align && kept == ipcp.tempo_prev)
-    return;
-
-  // with near events left out tempo_prev and tempo_prev2 hold run starts, the table chains run start to run start
-  if ((IPCP_TEMPO_SEL || ipcp.tf_far) && tempo_sel_skip(line))
-    return;
-
-  if (IPCP_TEMPO_FAR && !ipcp.tf_far)
-    tempo_far_event();
-  if (ipcp.tf_far)
-    STAT_EVENT(0, IPCP_TEMPO_FAR_KEPT);
-  if (ipcp.tf_far && ipcp.tf_sweep < IPCP_TEMPO_N / IPCP_TEMPO_WAYS)
-    tempo_far_sweep();
-
-  if (align) {
-    tempo_align(line, kept, load_pc, thr);
-    return;
-  }
-
+static void tempo_pair_learn(Addr line) {
   // an entry keeps only the low line bits of its targets, so it only learns pairs inside one window of the high bits
-  if (ipcp.tempo_prev && kept >> LINE_BITS == ipcp.tempo_prev >> LINE_BITS)
-    tempo_far_learn(ipcp.tempo_prev, line, 0);
-  if (ipcp.tempo_prev2 && kept >> LINE_BITS == ipcp.tempo_prev2 >> LINE_BITS)
-    tempo_far_learn(ipcp.tempo_prev2, line, 1);
+  if (ipcp.tempo_prev && line >> LINE_BITS == ipcp.tempo_prev >> LINE_BITS)
+    tempo_gate_learn(ipcp.tempo_prev, line, 0);
+  if (ipcp.tempo_prev2 && line >> LINE_BITS == ipcp.tempo_prev2 >> LINE_BITS)
+    tempo_gate_learn(ipcp.tempo_prev2, line, 1);
   ipcp.tempo_prev2 = ipcp.tempo_prev;
-  ipcp.tempo_prev = kept;
+  ipcp.tempo_prev = line;
+}
 
-  if (thr && ipcp.mode[CLASS_TEMPO] == MODE_SAMPLE && sample_next(&ipcp.sample_tick[CLASS_TEMPO]))
-    return;
-
-  uns degree = thr && ipcp.mode[CLASS_TEMPO] != MODE_FULL ? 1 : IPCP_TEMPO_DEGREE;
-  uns ip_tag;
-  ipcp.cur_ip = ip_slot(load_pc, &ip_tag);
+static void tempo_pair_walk(Addr line, uns degree) {
   Addr cur = line;
 
   for (uns k = 0; k < degree; k++) {
@@ -1987,7 +1702,7 @@ static void ipcp_tempo(Addr line_addr, Addr load_pc) {
 
     // the second successor is two misses ahead even when the first is unknown
     if (t && t->conf2 >= IPCP_TEMPO_CONF) {
-      Addr far = (cur & ~((1ULL << LINE_BITS) - 1)) | t->next2;
+      Addr far = tempo_pair_target(cur, t->next2);
       if (far != line && !tempo_issue(line, far))
         break;
     }
@@ -1995,7 +1710,7 @@ static void ipcp_tempo(Addr line_addr, Addr load_pc) {
     if (!t || t->conf < IPCP_TEMPO_CONF)
       break;
 
-    Addr target = (cur & ~((1ULL << LINE_BITS) - 1)) | t->next;
+    Addr target = tempo_pair_target(cur, t->next);
     if (target == line || !tempo_issue(line, target))
       break;
 
@@ -2003,15 +1718,79 @@ static void ipcp_tempo(Addr line_addr, Addr load_pc) {
   }
 }
 
-/* rotates a region footprint so the trigger offset is at bit 0 */
+static Flag tempo_sweep_open(void) {
+  return ipcp.tf_sweep < TEMPO_SETS;
+}
+
+static void ipcp_tempo(Addr line_addr, Addr load_pc) {
+  Flag thr = ipcp_throttled();
+  Addr line = line_addr >> LOG2(DCACHE_LINE_SIZE);
+  STAT_EVENT(0, ipcp.train_class == CLASS_NUM ? IPCP_TEMPO_CALL_NONE : IPCP_TEMPO_CALL_GS + ipcp.train_class);
+
+  // sift class, the general class waits for the sweep, so it reads no entry of the other format
+  if (ipcp.sf_flush) {
+    if (tempo_sweep_open()) {
+      tempo_sweep();
+      STAT_EVENT(0, IPCP_SIFT_FLUSH_EVENT);
+      return;
+    }
+
+    ipcp.sf_flush = FALSE;
+  }
+
+  // a passed trial ends the temporal class, in memo mode an event still moves the sweep that clears the table for the memo
+  if (ipcp.pam_passed) {
+    if (ipcp.pam_on && tempo_sweep_open())
+      tempo_sweep();
+    return;
+  }
+
+  Flag run = tempo_run_on();
+
+  if (run && tempo_sweep_open()) {
+    tempo_sweep();
+    STAT_EVENT(0, IPCP_TEMPO_RUN_SWEEP_EVENT);
+  } else {
+    tempo_run_event(line, load_pc);
+  }
+
+  // run mode takes every event, the general class below is off and no general epoch runs
+  if (run)
+    return;
+
+  if (line == ipcp.tempo_prev)
+    return;
+
+  // with near events left out tempo_prev and tempo_prev2 hold run starts, the table chains run start to run start
+  if (IPCP_TEMPO_SEL && tempo_sel_skip(line))
+    return;
+
+  tempo_epoch_event();
+  tempo_pair_learn(line);
+  if (thr && ipcp.mode[CLASS_TEMPO] == MODE_SAMPLE && sample_next(&ipcp.sample_tick[CLASS_TEMPO]))
+    return;
+
+  uns degree = thr && ipcp.mode[CLASS_TEMPO] != MODE_FULL ? 1 : IPCP_TEMPO_DEGREE;
+  uns ip_tag;
+  ipcp.cur_ip = ip_slot(load_pc, &ip_tag);
+  tempo_pair_walk(line, degree);
+}
+
+static uns64 spat_region_mask(void) {
+  uns r = IPCP_SPAT_REGION;
+  return r == 64 ? ~0ULL : (1ULL << r) - 1;
+}
+
 static uns64 spat_anchor(uns64 bits, uns trig) {
   uns r = IPCP_SPAT_REGION;
-  uns64 mask = r == 64 ? ~0ULL : (1ULL << r) - 1;
+  uns64 mask = spat_region_mask();
   return trig ? ((bits >> trig) | (bits << (r - trig))) & mask : bits & mask;
 }
 
+#define SPAT_CNT_MAX 31
+
 static void spat_merge(uns8* cnt, uns64 anchored) {
-  if (cnt[0] >= 31)
+  if (cnt[0] >= SPAT_CNT_MAX)
     for (uns i = 0; i < IPCP_SPAT_REGION; i++)
       cnt[i] /= 2;
 
@@ -2028,7 +1807,6 @@ static uns spat_pc_tag(Addr pc) {
   return (pc >> 3) & 0x3FF;
 }
 
-/* at the end of a region generation its footprint trains the offset and pc patterns */
 static void spat_retire(typeof(ipcp.spat_at) a) {
   if (!a->valid)
     return;
@@ -2037,16 +1815,17 @@ static void spat_retire(typeof(ipcp.spat_at) a) {
   spat_merge(&ipcp.spat_opt[a->trig * IPCP_SPAT_REGION], anchored);
 
   typeof(ipcp.spat_ppt) e = &ipcp.spat_ppt[a->pc_index];
+
   if (!e->cnt[0] || e->tag != a->pc_tag) {
     for (uns i = 0; i < 64; i++)
       e->cnt[i] = 0;
     e->tag = a->pc_tag;
   }
+
   spat_merge(e->cnt, anchored);
   a->valid = FALSE;
 }
 
-/* lines of a new region to prefetch, the pc pattern once it has enough generations, else the offset pattern */
 static uns64 spat_predict(Addr pc, uns trig) {
   typeof(ipcp.spat_ppt) e = &ipcp.spat_ppt[spat_pc_index(pc)];
   uns8* cnt = &ipcp.spat_opt[trig * IPCP_SPAT_REGION];
@@ -2066,23 +1845,23 @@ static uns64 spat_predict(Addr pc, uns trig) {
       anchored |= 1ULL << i;
 
   uns r = IPCP_SPAT_REGION;
-  return trig ? ((anchored << trig) | (anchored >> (r - trig))) & (r == 64 ? ~0ULL : (1ULL << r) - 1) : anchored;
+  return trig ? ((anchored << trig) | (anchored >> (r - trig))) & spat_region_mask() : anchored;
 }
 
-/* TRUE when the ip of this pc streamed in its last three trains */
 static Flag ip_stream_recent(Addr pc) {
   const Ipcp_Ip* e = ip_find(pc);
   return e && e->gs_rec;
 }
 
-/* issues the pending lines of a region nearest the access first, at most the class degree per access */
 static void spat_drain(typeof(ipcp.spat_at) a, Addr line, Addr pc) {
   Flag thr = ipcp_throttled();
+
   if (!a->pend)
     return;
 
-  // the stride, stream and periodic runs keep their own lookahead, spatial lines would only arrive late in front of them
   Ipcp_Class tc = ipcp.train_class;
+
+  // the stride, stream and periodic runs keep their own lookahead, spatial lines would only arrive late in front of them
   if (tc == CLASS_GS || tc == CLASS_CS || tc == CLASS_PS)
     return;
 
@@ -2109,11 +1888,14 @@ static void spat_drain(typeof(ipcp.spat_at) a, Addr line, Addr pc) {
   for (int d = 1; d < (int)r && n < degree; d++) {
     for (int s = 0; s < 2 && n < degree; s++) {
       int o = s ? cur - d : cur + d;
+
       if (o < 0 || o >= (int)r || !(a->pend >> o & 1))
         continue;
+
       // the entry holds the region of this access, its line is rebuilt from the access, not from the stored region bits
       if (!issue(line, line / r * r + o, CLASS_SPAT))
         return;
+
       a->pend &= ~(1ULL << o);
       n++;
     }
@@ -2124,6 +1906,7 @@ static void spat_touch(typeof(ipcp.spat_at) a) {
   uns old = a->valid ? a->lru : IPCP_SPAT_AT_N;
   for (uns i = 0; i < IPCP_SPAT_AT_N; i++) {
     typeof(ipcp.spat_at) x = &ipcp.spat_at[i];
+
     if (x != a && x->valid && x->lru <= old)
       x->lru++;
   }
@@ -2131,7 +1914,6 @@ static void spat_touch(typeof(ipcp.spat_at) a) {
   a->lru = 0;
 }
 
-/* the spatial footprint class, regions learn which of their lines a generation touches */
 static void spat_access(Addr line_addr, Addr pc) {
   Addr line = line_addr >> LOG2(DCACHE_LINE_SIZE);
   Addr region = line / IPCP_SPAT_REGION;
@@ -2141,10 +1923,12 @@ static void spat_access(Addr line_addr, Addr pc) {
 
   for (uns i = 0; i < IPCP_SPAT_AT_N; i++) {
     typeof(ipcp.spat_at) x = &ipcp.spat_at[i];
+
     if (x->valid && x->region == region) {
       a = x;
       break;
     }
+
     if (!x->valid || (victim->valid && x->lru > victim->lru))
       victim = x;
   }
@@ -2170,47 +1954,50 @@ typedef struct {
   uns line, run;
 } Pam_Anchor;
 
-/* bit widths of the gap classes, the fourth class is an anchor that starts where the one before ends */
-static const uns pam_cls[4] = {4, 8, 14, 0};
+#define PAM_GAP_ADJACENT 3
+#define PAM_GAP_NONE 4
 
-/* the gap class of a distance between two sorted anchors, run is the run of the lower one, 4 when no class holds it */
-static uns pam_gap_class(uns gap, uns run) {
-  if (gap == run)
-    return 3;
+/* an adjacent anchor starts where the run before it ends, its record holds no gap */
+static const uns pam_gap_bits[4] = {4, 8, 14, 0};
+
+static uns pam_gap_class(uns gap, uns lower_run) {
+  if (gap == lower_run)
+    return PAM_GAP_ADJACENT;
 
   uns c = 0;
-  while (c < 3 && gap >> pam_cls[c])
+  while (c < PAM_GAP_ADJACENT && gap >> pam_gap_bits[c])
     c++;
-  return c < 3 ? c : 4;
+  return c < PAM_GAP_ADJACENT ? c : PAM_GAP_NONE;
 }
 
-/* set j of a line, the step of the later sets comes from the line bits above the set index */
 static uns pam_set(uns line, uns j) {
-  uns sets = pam_sets();
+  uns sets = TEMPO_SETS;
   uns q = line / sets;
   return (line % sets + j * (PAM_STEP * (q % sets) + 1)) % sets;
 }
 
-/* a single multiply as in tempo_find puts many lines a fixed number of table spans apart on one tag, the xor keeps the chunks of a line apart */
 static uns pam_way_tag(uns line, uns c) {
   uns64 h = (uns64)line * 0x9E3779B97F4A7C15ULL;
+  // one multiply as in tempo_find leaves many lines a fixed number of table spans apart on one tag
   h = (h ^ h >> 32) * 0x9E3779B97F4A7C15ULL;
   return (uns)(h >> (64 - PAM_WAY_TAG)) ^ c;
 }
 
-/* the ways a sorted anchor list takes, 0 when a gap has no class */
 static uns pam_way_chunks(const Pam_Anchor* s, uns n) {
   uns chunks = 1, pos = LINE_BITS + 2;
   for (uns i = 1; i < n; i++) {
     uns c = pam_gap_class(s[i].line - s[i - 1].line, s[i - 1].run);
-    if (c == 4)
+
+    if (c == PAM_GAP_NONE)
       return 0;
 
-    uns w = 2 + pam_cls[c] + 2;
+    uns w = 2 + pam_gap_bits[c] + 2;
+
     if (pos + w > PAM_WAY_DATA) {
       chunks++;
       pos = 0;
     }
+
     pos += w;
   }
 
@@ -2257,7 +2044,6 @@ static uns pam_way_scan(uns line, uns8* st) {
   return m;
 }
 
-/* capped since a chunk of another line with a matching tag may follow */
 static uns pam_way_unpack(uns line, const uns8* st, uns m, Pam_Anchor* out) {
   uns64 d = pam_way_get(pam_way_at(line, pam_way_find(st, 0))) >> PAM_WAY_TAG;
   uns at = low_line(d ^ line);
@@ -2266,15 +2052,19 @@ static uns pam_way_unpack(uns line, const uns8* st, uns m, Pam_Anchor* out) {
 
   for (uns k = 0; k < m; k++) {
     uns pos = k ? 0 : LINE_BITS + 2;
+
     if (k)
       d = pam_way_get(pam_way_at(line, pam_way_find(st, k))) >> PAM_WAY_TAG;
 
+    // capped since a chunk of another line with a matching tag may follow
     while (n < PAM_ANCH_MAX && pos + 2 + 2 <= PAM_WAY_DATA) {
-      uns w = pam_cls[d >> pos & 3];
+      uns w = pam_gap_bits[d >> pos & 3];
+
       if (pos + 2 + w + 2 > PAM_WAY_DATA)
         break;
 
       uns gap = w ? d >> (pos + 2) & ((1u << w) - 1) : out[n - 1].run;
+
       if (!gap)
         break;
 
@@ -2287,12 +2077,13 @@ static uns pam_way_unpack(uns line, const uns8* st, uns m, Pam_Anchor* out) {
   return n;
 }
 
-/* anchors within a run of one the record held go first, so a line seen once cannot push out a line seen twice */
 static uns pam_select(const Pam_Anchor* old, uns old_n, Pam_Anchor* out, uns line, uns lim) {
   uns n = 0;
+  // anchors within a run of one the record held go first, so a line seen once cannot push out a line seen twice
   for (uns pass = 0; pass < 2; pass++) {
     for (uns i = 0; i < ipcp.pam_coll_n; i++) {
       Pam_Anchor x = {ipcp.pam_coll[i].line, ipcp.pam_coll[i].run};
+
       // an anchor on the register line can pack chunk 0 to 0, which reads as a free way
       if (x.line == line) {
         STAT_EVENT(0, IPCP_PAM_WAY_SELF);
@@ -2302,6 +2093,7 @@ static uns pam_select(const Pam_Anchor* old, uns old_n, Pam_Anchor* out, uns lin
       Flag held = FALSE;
       for (uns k = 0; k < old_n; k++)
         held = held || abs((int)x.line - (int)old[k].line) < PAM_RUN;
+
       if (held != !pass)
         continue;
 
@@ -2314,15 +2106,20 @@ static uns pam_select(const Pam_Anchor* old, uns old_n, Pam_Anchor* out, uns lin
       t[at] = x;
 
       uns chunks = pam_way_chunks(t, n + 1);
+
       if (!chunks) {
         STAT_EVENT(0, IPCP_PAM_ANCHOR_WIDE);
-      } else if (chunks > lim || n + 1 > PAM_ANCH_MAX) {
-        STAT_EVENT(0, IPCP_PAM_ANCHOR_CUT);
-      } else {
-        n++;
-        for (uns k = 0; k < n; k++)
-          out[k] = t[k];
+        continue;
       }
+
+      if (chunks > lim || n + 1 > PAM_ANCH_MAX) {
+        STAT_EVENT(0, IPCP_PAM_ANCHOR_CUT);
+        continue;
+      }
+
+      n++;
+      for (uns k = 0; k < n; k++)
+        out[k] = t[k];
     }
   }
 
@@ -2333,6 +2130,7 @@ static int pam_way_next(const uns8* st, uns* cur) {
   uns slots = 4 * pam_probes();
   for (; *cur < 2 * slots; (*cur)++) {
     uns8 s = st[*cur % slots];
+
     if (*cur < slots ? s >= PAM_WAY_OWN : s == PAM_WAY_FREE)
       return (*cur)++ % slots;
   }
@@ -2372,13 +2170,14 @@ static void pam_commit(uns line) {
 
   if (!m)
     STAT_EVENT(0, IPCP_PAM_ENTRY_NEW);
+
   uns cur = 0, k = 0, pos = LINE_BITS + 2;
   uns64 d = low_line(out[0].line ^ line) | (uns64)(out[0].run - 1) << LINE_BITS;
 
   for (uns i = 1; i <= n; i++) {
     uns gap = i < n ? out[i].line - out[i - 1].line : 0;
     uns c = i < n ? pam_gap_class(gap, out[i - 1].run) : 0;
-    uns w = pam_cls[c];
+    uns w = pam_gap_bits[c];
 
     if (i == n || pos + 2 + w + 2 > PAM_WAY_DATA) {
       int slot = pam_way_next(st, &cur);
@@ -2387,6 +2186,7 @@ static void pam_commit(uns line) {
       d = 0;
       pos = 0;
     }
+
     if (i == n)
       break;
 
@@ -2408,7 +2208,6 @@ static void pam_commit(uns line) {
   }
 }
 
-/* a line that finds the ring full is dropped, a ring that backed up would lose the lead of every line behind it */
 static Flag pam_lookup(uns line) {
   uns8 st[4 * PAM_PROBES];
   uns m = pam_way_scan(line, st);
@@ -2424,10 +2223,12 @@ static Flag pam_lookup(uns line) {
   for (uns i = 0; i < n; i++) {
     for (uns k = 0; k < a[i].run; k++) {
       STAT_EVENT(0, IPCP_PAM_DECODED);
+      // a line that finds the ring full is dropped, a ring that backed up would lose the lead of every line behind it
       if (ipcp.pam_ring_n >= IPCP_PAM_RING) {
         STAT_EVENT(0, IPCP_PAM_RING_LOST);
         continue;
       }
+
       ipcp.pam_ring[(ipcp.pam_ring_head + ipcp.pam_ring_n) % IPCP_PAM_RING] = low_line(a[i].line + k);
       ipcp.pam_ring_n++;
     }
@@ -2436,7 +2237,6 @@ static Flag pam_lookup(uns line) {
   return TRUE;
 }
 
-/* a line up to 3 above a held anchor extends the run of that anchor */
 static void pam_collect(Addr line) {
   if (line >> LINE_BITS != ipcp.pam_high) {
     STAT_EVENT(0, IPCP_PAM_HIGH_DROP);
@@ -2444,6 +2244,7 @@ static void pam_collect(Addr line) {
   }
 
   uns low = low_line(line);
+
   // the lines around the register line are the walk itself
   if (abs((int)low - (int)ipcp.pam_line) <= PAM_NEAR)
     return;
@@ -2451,6 +2252,7 @@ static void pam_collect(Addr line) {
   STAT_EVENT(0, IPCP_PAM_COLLECT);
   for (uns i = 0; i < ipcp.pam_coll_n; i++) {
     uns base = ipcp.pam_coll[i].line;
+
     if (low >= base && low - base < PAM_RUN) {
       ipcp.pam_coll[i].run = MAX2(ipcp.pam_coll[i].run, low - base + 1);
       return;
@@ -2467,7 +2269,6 @@ static void pam_collect(Addr line) {
   ipcp.pam_coll_n++;
 }
 
-/* a used share under ipcp_pam_exit ends memo mode for good, far mode goes on behind a sweep of the memo bits */
 static void pam_window(void) {
   Flag stay = 100 * ipcp.pam_used >= IPCP_PAM_EXIT_PCT * PAM_WINDOW;
   ipcp.pam_iss = ipcp.pam_used = ipcp.pam_wait = 0;
@@ -2480,10 +2281,8 @@ static void pam_window(void) {
   ipcp.pam_on = FALSE;
   ipcp.pam_done = TRUE;
   ipcp.pam_ring_n = ipcp.pam_coll_n = 0;
-  tempo_far_start();
 }
 
-/* memo mode is left the way an exit leaves it but may start again at the next lock */
 static void pam_release(void) {
   ipcp.pam_lock = FALSE;
   ipcp.pam_cnt = ipcp.pam_conf = ipcp.pam_candn = ipcp.pam_idle = 0;
@@ -2494,17 +2293,20 @@ static void pam_release(void) {
   STAT_EVENT(0, IPCP_PAM_LEAVE);
   ipcp.pam_on = FALSE;
   ipcp.pam_ring_n = ipcp.pam_coll_n = ipcp.pam_wait = 0;
-  tempo_far_start();
 }
 
-/* no closed window in ipcp_pam_slow hook calls marks the pc as no producer, a second barred pc ends memo mode for good */
-static void pam_slow(void) {
-  STAT_EVENT(0, IPCP_PAM_SLOW_EXIT);
+static void pam_bar_release(void) {
   if (ipcp.pam_barred)
     ipcp.pam_done = TRUE;
   ipcp.pam_bar = ipcp.pam_pc;
   ipcp.pam_barred = TRUE;
   pam_release();
+}
+
+/* a memo that closes no window in 2^ipcp_pam_slow hook calls has a pc that produces nothing */
+static void pam_slow(void) {
+  STAT_EVENT(0, IPCP_PAM_SLOW_EXIT);
+  pam_bar_release();
 }
 
 static void pam_trial_start(void) {
@@ -2521,19 +2323,12 @@ static void pam_trial_stop(void) {
   ipcp.pam_ring_n = ipcp.pam_coll_n = ipcp.pam_wait = 0;
 }
 
-/* a failed or slow trial bars the pc of the register as a slow memo does, the second barred pc ends trials and memo mode */
 static void pam_trial_fail(uns stat) {
   STAT_EVENT(0, stat);
   pam_trial_stop();
-
-  if (ipcp.pam_barred)
-    ipcp.pam_done = TRUE;
-  ipcp.pam_bar = ipcp.pam_pc;
-  ipcp.pam_barred = TRUE;
-  pam_release();
+  pam_bar_release();
 }
 
-/* a latch leaves the start of memo mode to the lock test of the next hook call */
 static void pam_trial_window(void) {
   Flag used = 100 * ipcp.pt_used >= IPCP_PAM_EXIT_PCT * PT_WINDOW;
   Flag ratio = PT_SAMPLE * ipcp.pt_used >= IPCP_PAM_DUEL_X * ipcp.pt_tused;
@@ -2558,10 +2353,9 @@ static void pam_trial_window(void) {
     return;
 
   STAT_EVENT(0, IPCP_PAM_TRIAL_LATCH);
-  STAT_EVENT(0, IPCP_TEMPO_FAR_ENTER);
   ipcp.pam_trial = FALSE;
-  ipcp.tf_far = TRUE;
-  tempo_far_start();
+  // the latch leaves the start of memo mode to the lock test of the next hook call
+  ipcp.pam_passed = TRUE;
 }
 
 static void pam_trial_step(uns from, uns low, Flag jump) {
@@ -2582,7 +2376,6 @@ static void pam_trial_step(uns from, uns low, Flag jump) {
   }
 }
 
-/* a line the queue refuses stays at the head for the next call */
 static void pam_ring_issue(Addr line) {
   ipcp.pam_pace = MIN2(ipcp.pam_pace + 1, IPCP_PAM_PACE);
   if (!ipcp.pam_ring_n || ipcp.pam_pace < IPCP_PAM_PACE)
@@ -2592,12 +2385,13 @@ static void pam_ring_issue(Addr line) {
   if (ipcp.ins_cycle == cycle_count && ipcp.ins_count >= PREF_INSERT_PER_CYCLE)
     return;
 
-  // the ring keeps low lines, the bits above them come from the register
   Addr target = (ipcp.pam_high << LINE_BITS) | ipcp.pam_ring[ipcp.pam_ring_head];
   Flag recent = filter_hit(low_line(target));
   ipcp.pam_drain = TRUE;
   Flag ok = issue(line, target, ipcp.pam_trial ? CLASS_PAMT : CLASS_TEMPO);
   ipcp.pam_drain = FALSE;
+
+  // a line the queue refuses stays at the head for the next call
   if (!ok) {
     STAT_EVENT(0, ipcp.pam_trial ? IPCP_PAM_TRIAL_QF : IPCP_PAM_QF);
     return;
@@ -2625,6 +2419,92 @@ static void pam_ring_issue(Addr line) {
     pam_window();
 }
 
+static Flag pam_reg_claim(uns hash) {
+  Flag gone = !ipcp.pam_cnt || ipcp.pam_age + 1 >= PAM_AGE;
+
+  if (!gone) {
+    ipcp.pam_age++;
+    return FALSE;
+  }
+
+  if (ipcp.pam_barred && hash == ipcp.pam_bar)
+    return FALSE;
+
+  ipcp.pam_pc = hash;
+  ipcp.pam_conf = ipcp.pam_age = ipcp.pam_candn = 0;
+  STAT_EVENT(0, IPCP_PAM_CAND);
+  return TRUE;
+}
+
+static Flag pam_reg_train(uns low, uns next) {
+  ipcp.pam_age = 0;
+  if (low == ipcp.pam_line) {
+    ipcp.pam_candn = 0;
+    // a candidate that stays on its line is no walk
+    if (++ipcp.pam_cnt >= PAM_CNT_MAX)
+      ipcp.pam_cnt = 0;
+    return FALSE;
+  }
+
+  if (low != next) {
+    // a single load off the walk would end every walk whose pc also loads elsewhere now and then
+    if (++ipcp.pam_candn >= IPCP_PAM_HYST)
+      ipcp.pam_cnt = ipcp.pam_candn = 0;
+    return FALSE;
+  }
+
+  ipcp.pam_candn = 0;
+  // a walk loads a line more than once before it steps
+  ipcp.pam_conf = ipcp.pam_cnt >= 2 ? ipcp.pam_conf + 1 : ipcp.pam_conf - (ipcp.pam_conf > 0);
+  if (ipcp.pam_conf >= PAM_LOCK) {
+    ipcp.pam_lock = TRUE;
+    STAT_EVENT(0, IPCP_PAM_LOCK);
+  }
+  return TRUE;
+}
+
+static Flag pam_reg_follow(uns low, uns next, Flag active, Flag* jump) {
+  if (low == ipcp.pam_line || low == next) {
+    ipcp.pam_candn = 0;
+    return low == next;
+  }
+
+  if (low == low_line(ipcp.pam_line - 1))
+    return FALSE;
+
+  if (active)
+    STAT_EVENT(0, IPCP_PAM_OFFSTREAM);
+  Flag agree = ipcp.pam_candn && (low == ipcp.pam_cand || low == low_line(ipcp.pam_cand + 1));
+  ipcp.pam_candn = agree ? ipcp.pam_candn + 1 : 1;
+  ipcp.pam_cand = low;
+
+  if (ipcp.pam_candn < IPCP_PAM_HYST)
+    return FALSE;
+
+  ipcp.pam_candn = 0;
+  *jump = TRUE;
+  return TRUE;
+}
+
+static void pam_reg_step(Addr line, uns low, Flag active, Flag jump) {
+  uns from = ipcp.pam_line;
+  ipcp.pam_line = low;
+  ipcp.pam_high = line >> LINE_BITS;
+  ipcp.pam_cnt = 1;
+
+  if (!active) {
+    if (ipcp.pam_trial)
+      pam_trial_step(from, low, jump);
+    return;
+  }
+
+  pam_commit(from);
+  ipcp.pam_coll_n = 0;
+  STAT_EVENT(0, jump ? IPCP_PAM_JUMP : IPCP_PAM_STEP);
+  for (uns k = jump ? 0 : 1; k <= 1; k++)
+    pam_lookup(low_line(low + k));
+}
+
 static void pam_access(Addr line_addr, Addr pc, Ipcp_Event ev) {
   Addr line = line_addr >> LOG2(DCACHE_LINE_SIZE);
   uns low = low_line(line);
@@ -2648,66 +2528,15 @@ static void pam_access(Addr line_addr, Addr pc, Ipcp_Event ev) {
     if ((active || ipcp.pam_trial) && ev != EV_HIT)
       pam_collect(line);
   } else if (!mine) {
-    Flag gone = !ipcp.pam_cnt || ipcp.pam_age + 1 >= PAM_AGE;
-    if (!gone) {
-      ipcp.pam_age++;
-    } else if (!ipcp.pam_barred || hash != ipcp.pam_bar) {
-      ipcp.pam_pc = hash;
-      ipcp.pam_conf = ipcp.pam_age = ipcp.pam_candn = 0;
-      moved = TRUE;
-      STAT_EVENT(0, IPCP_PAM_CAND);
-    }
+    moved = pam_reg_claim(hash);
   } else if (!ipcp.pam_lock) {
-    ipcp.pam_age = 0;
-    if (low == ipcp.pam_line) {
-      ipcp.pam_candn = 0;
-      // a candidate that stays on its line is no walk
-      if (++ipcp.pam_cnt >= PAM_CNT_MAX)
-        ipcp.pam_cnt = 0;
-    } else if (low == next) {
-      ipcp.pam_candn = 0;
-      // a walk loads a line more than once before it steps
-      ipcp.pam_conf = ipcp.pam_cnt >= 2 ? ipcp.pam_conf + 1 : ipcp.pam_conf - (ipcp.pam_conf > 0);
-      moved = TRUE;
-      if (ipcp.pam_conf >= PAM_LOCK) {
-        ipcp.pam_lock = TRUE;
-        STAT_EVENT(0, IPCP_PAM_LOCK);
-      }
-    } else if (++ipcp.pam_candn >= IPCP_PAM_HYST) {
-      // a single load off the walk would end every walk whose pc also loads elsewhere now and then
-      ipcp.pam_cnt = ipcp.pam_candn = 0;
-    }
-  } else if (low == ipcp.pam_line || low == next) {
-    ipcp.pam_candn = 0;
-    moved = low == next;
-  } else if (low != low_line(ipcp.pam_line - 1)) {
-    if (active)
-      STAT_EVENT(0, IPCP_PAM_OFFSTREAM);
-    Flag agree = ipcp.pam_candn && (low == ipcp.pam_cand || low == low_line(ipcp.pam_cand + 1));
-    ipcp.pam_candn = agree ? ipcp.pam_candn + 1 : 1;
-    ipcp.pam_cand = low;
-    if (ipcp.pam_candn >= IPCP_PAM_HYST) {
-      ipcp.pam_candn = 0;
-      moved = jump = TRUE;
-    }
+    moved = pam_reg_train(low, next);
+  } else {
+    moved = pam_reg_follow(low, next, active, &jump);
   }
 
-  if (moved) {
-    uns from = ipcp.pam_line;
-    ipcp.pam_line = low;
-    ipcp.pam_high = line >> LINE_BITS;
-    ipcp.pam_cnt = 1;
-
-    if (active) {
-      pam_commit(from);
-      ipcp.pam_coll_n = 0;
-      STAT_EVENT(0, jump ? IPCP_PAM_JUMP : IPCP_PAM_STEP);
-      for (uns k = jump ? 0 : 1; k <= 1; k++)
-        pam_lookup(low_line(low + k));
-    } else if (ipcp.pam_trial) {
-      pam_trial_step(from, low, jump);
-    }
-  }
+  if (moved)
+    pam_reg_step(line, low, active, jump);
 
   // a lock on a pc that walked once and stopped would hold memo mode for the rest of the run
   if (ipcp.pam_lock && IPCP_PAM_IDLE) {
@@ -2726,15 +2555,15 @@ static void pam_access(Addr line_addr, Addr pc, Ipcp_Event ev) {
   }
   if (ipcp.pam_trial && IPCP_PAM_SLOW && ++ipcp.pam_wait >> IPCP_PAM_SLOW)
     pam_trial_fail(IPCP_PAM_TRIAL_SLOW);
-  if (!ipcp.pam_trial && !ipcp.pam_on && !ipcp.pam_done && !ipcp.tf_far && ipcp.pam_lock && !tempo_run_on() &&
-      ipcp.tf_sweep >= IPCP_TEMPO_N / IPCP_TEMPO_WAYS && !ipcp.sf_flush)
+  if (!ipcp.pam_trial && !ipcp.pam_on && !ipcp.pam_done && !ipcp.pam_passed && ipcp.pam_lock && !tempo_run_on() &&
+      ipcp.tf_sweep >= TEMPO_SETS && !ipcp.sf_flush)
     pam_trial_start();
 
-  if (!ipcp.pam_on && !ipcp.pam_done && ipcp.tf_far && ipcp.pam_lock) {
+  if (!ipcp.pam_on && !ipcp.pam_done && ipcp.pam_passed && ipcp.pam_lock) {
     ipcp.pam_on = TRUE;
     ipcp.pam_iss = ipcp.pam_used = ipcp.pam_coll_n = ipcp.pam_ring_n = ipcp.pam_ring_head = ipcp.pam_pace = 0;
     ipcp.pam_wait = 0;
-    ipcp.tf_sweep = 0; // the sweep clears the far entries
+    ipcp.tf_sweep = 0; // the sweep clears the temporal entries
     STAT_EVENT(0, IPCP_PAM_ENTER);
   }
 
@@ -2764,7 +2593,7 @@ static void dbl_train(typeof(ipcp.dbl[0])* r, uns low) {
   Flag on_last = dbl_match(r, low, r->last);
   Flag on_alt = !on_last && r->alt_valid && dbl_match(r, low, r->alt);
   Flag step = TRUE; /* a far step that left the last line or the outlier */
-  Flag arm = FALSE; /* the step kept or set the constant */
+  Flag arm = FALSE;
 
   if (on_last || on_alt) {
     uns base = on_last ? r->last : r->alt;
@@ -2900,20 +2729,27 @@ static void dbl_access(Addr line_addr, Addr pc, Ipcp_Event ev) {
   }
 }
 
+#define SIFT_SIG_LOW_BITS 12
+#define SIFT_SIG_LOW 0xFFF
+#define SIFT_LOW_MASK ((1u << SIFT_LOW_BITS) - 1)
+#define SIFT_HAS_NEXT 1
+#define SIFT_HAS_NEXT2 2
+
 static uns sift_sig(Addr pc) {
-  Addr h = pc >> 12;
-  return (uns)(pc & 0xFFF) | (uns)((h ^ (h >> 16) ^ (h >> 32) ^ (h >> 48)) & 0xFFFF) << 12;
+  Addr h = pc >> SIFT_SIG_LOW_BITS;
+  return (uns)(pc & SIFT_SIG_LOW) | (uns)((h ^ (h >> 16) ^ (h >> 32) ^ (h >> 48)) & 0xFFFF) << SIFT_SIG_LOW_BITS;
 }
 
 /* a load a few bytes above another load reads the value that one loaded */
 static Flag sift_above(uns s, uns base) {
-  return s >> 12 == base >> 12 && (s & 0xFFF) > (base & 0xFFF) && (s & 0xFFF) - (base & 0xFFF) <= SIFT_PC_NEAR;
+  return s >> SIFT_SIG_LOW_BITS == base >> SIFT_SIG_LOW_BITS && (s & SIFT_SIG_LOW) > (base & SIFT_SIG_LOW) &&
+         (s & SIFT_SIG_LOW) - (base & SIFT_SIG_LOW) <= SIFT_PC_NEAR;
 }
 
 static Flag sift_store(Addr line, uns* stored) {
   for (uns i = 0; i < 2; i++) {
     if (ipcp.sf_win[i].valid && ipcp.sf_win[i].high == line >> SIFT_LOW_BITS) {
-      *stored = (uns)(line & ((1u << SIFT_LOW_BITS) - 1)) | i << SIFT_LOW_BITS;
+      *stored = (uns)(line & SIFT_LOW_MASK) | i << SIFT_LOW_BITS;
       return TRUE;
     }
   }
@@ -2921,7 +2757,7 @@ static Flag sift_store(Addr line, uns* stored) {
 }
 
 static Addr sift_line(uns stored) {
-  return ipcp.sf_win[stored >> SIFT_LOW_BITS].high << SIFT_LOW_BITS | (stored & ((1u << SIFT_LOW_BITS) - 1));
+  return ipcp.sf_win[stored >> SIFT_LOW_BITS].high << SIFT_LOW_BITS | (stored & SIFT_LOW_MASK);
 }
 
 static void sift_win_vote(Addr line) {
@@ -2947,7 +2783,6 @@ static void sift_win_vote(Addr line) {
   STAT_EVENT(0, IPCP_SIFT_WIN);
 }
 
-/* a 3 bit vote, the holder loses the role only at 0 */
 static Flag sift_vote(uns* holder, uns* vote, uns sig) {
   if (*vote && *holder == sig) {
     *vote = MIN2(*vote + 1, SIFT_VOTE_MAX);
@@ -2961,6 +2796,7 @@ static Flag sift_vote(uns* holder, uns* vote, uns sig) {
 
   if (*holder != sig)
     STAT_EVENT(0, IPCP_SIFT_ROLE_FLIP);
+
   *holder = sig;
   *vote = 1;
   return TRUE;
@@ -2975,11 +2811,11 @@ static Flag sift_on(void) {
 static typeof(ipcp.tempo) sift_find(Addr line, uns* set, uns* tag) {
   uns64 h = line * 0x9E3779B97F4A7C15ULL;
   *tag = SIFT_TYPE | ((uns)(h >> 50) & (SIFT_TYPE - 1));
-  *set = (h >> 20) % (IPCP_TEMPO_N / IPCP_TEMPO_WAYS);
-  typeof(ipcp.tempo) a = &ipcp.tempo[*set * IPCP_TEMPO_WAYS];
+  *set = (h >> 20) % TEMPO_SETS;
+  typeof(ipcp.tempo) a = &ipcp.tempo[*set * TEMPO_WAYS];
 
-  for (uns w = 0; w < IPCP_TEMPO_WAYS; w++) {
-    if (sift_way_live(&a[w]) && a[w].tag == *tag) {
+  for (uns w = 0; w < TEMPO_WAYS; w++) {
+    if (tempo_live(&a[w]) && a[w].tag == *tag) {
       ipcp.tempo_lru[*set] = w;
       return &a[w];
     }
@@ -2988,28 +2824,31 @@ static typeof(ipcp.tempo) sift_find(Addr line, uns* set, uns* tag) {
   return NULL;
 }
 
+static typeof(ipcp.tempo) sift_victim(typeof(ipcp.tempo) a, uns set) {
+  uns w = TEMPO_WAYS;
+  for (uns i = 0; i < TEMPO_WAYS && w == TEMPO_WAYS; i++)
+    if (!tempo_live(&a[i]))
+      w = i;
+
+  if (w == TEMPO_WAYS) {
+    w = (ipcp.tempo_lru[set] + 1) % TEMPO_WAYS;
+    STAT_EVENT(0, IPCP_SIFT_REPL);
+  }
+  if (tempo_live(&a[w]) && !(a[w].tag & SIFT_TYPE))
+    STAT_EVENT(0, IPCP_SIFT_REPL_RUN);
+
+  return &a[w];
+}
+
 static void sift_put(uns key, uns c0, uns c1, uns kind) {
   uns set, tag;
   typeof(ipcp.tempo) t = sift_find(sift_line(key), &set, &tag);
-  typeof(ipcp.tempo) a = &ipcp.tempo[set * IPCP_TEMPO_WAYS];
+  typeof(ipcp.tempo) a = &ipcp.tempo[set * TEMPO_WAYS];
 
-  if (!t) {
-    uns w = IPCP_TEMPO_WAYS;
-    for (uns i = 0; i < IPCP_TEMPO_WAYS && w == IPCP_TEMPO_WAYS; i++)
-      if (!sift_way_live(&a[i]))
-        w = i;
+  if (!t)
+    t = sift_victim(a, set);
 
-    if (w == IPCP_TEMPO_WAYS) {
-      w = (ipcp.tempo_lru[set] + 1) % IPCP_TEMPO_WAYS;
-      STAT_EVENT(0, IPCP_SIFT_REPL);
-    }
-    if (sift_way_live(&a[w]) && !(a[w].tag & SIFT_TYPE))
-      STAT_EVENT(0, IPCP_SIFT_REPL_RUN);
-    t = &a[w];
-  }
-
-  // conf2 holds the valid bits of both children and conf the kind
-  *t = (typeof(*t)){.tag = tag, .conf = kind, .conf2 = 3, .next = c0, .next2 = c1};
+  *t = (typeof(*t)){.tag = tag, .conf = kind, .conf2 = SIFT_HAS_NEXT | SIFT_HAS_NEXT2, .next = c0, .next2 = c1};
   ipcp.tempo_lru[set] = t - a;
   STAT_EVENT(0, IPCP_SIFT_WRITE);
 }
@@ -3017,6 +2856,7 @@ static void sift_put(uns key, uns c0, uns c1, uns kind) {
 static void sift_drop(uns key) {
   uns set, tag;
   typeof(ipcp.tempo) t = sift_find(sift_line(key), &set, &tag);
+
   if (!t)
     return;
 
@@ -3030,10 +2870,10 @@ static void sift_disarm(Flag own) {
   for (uns i = 0; i < SIFT_PEND; i++)
     ipcp.sf_pend[i].valid = FALSE;
 
-  ipcp.sf_off = own; // an own exit stays off until run mode is entered again
+  ipcp.sf_off = own;
   STAT_EVENT(0, own ? IPCP_SIFT_EXIT : IPCP_SIFT_RUN_END);
   ipcp.tf_sweep = 0;
-  ipcp.sf_flush = !own; // after run mode the general class waits behind the sweep
+  ipcp.sf_flush = !own; // run mode moves the sweep after an own exit, once run mode ended only this flag does
 }
 
 static void sift_queued(void) {
@@ -3059,16 +2899,18 @@ static Flag sift_issue(uns stored) {
     STAT_EVENT(0, IPCP_SIFT_QF);
     return FALSE;
   }
+
   if (fresh)
     sift_queued();
   return TRUE;
 }
 
-/* lines keep their order, once one waits in the pending register every later line waits too */
+/* the lines of a call keep their order, once one waits in the pending register every later line waits too */
 static void sift_send(const uns* lines, uns n) {
   Flag open = TRUE;
   for (uns i = 0; i < SIFT_PEND; i++)
     open = open && !ipcp.sf_pend[i].valid;
+
   for (uns k = 0; k < n && ipcp.sf_armed; k++) {
     if (open && sift_issue(lines[k]))
       continue;
@@ -3077,6 +2919,7 @@ static void sift_send(const uns* lines, uns n) {
     uns i = 0;
     while (i < SIFT_PEND && ipcp.sf_pend[i].valid)
       i++;
+
     if (i == SIFT_PEND) {
       STAT_EVENT(0, IPCP_SIFT_PEND_FULL);
       continue;
@@ -3094,6 +2937,7 @@ static void sift_pend_drain(void) {
 
     if (!sift_issue(ipcp.sf_pend[i].line))
       return;
+
     ipcp.sf_pend[i].valid = FALSE;
   }
 }
@@ -3108,16 +2952,16 @@ static void sift_lookup(Addr line) {
     return;
 
   STAT_EVENT(0, IPCP_SIFT_HIT);
-  if (t->conf2 & 1)
+  if (t->conf2 & SIFT_HAS_NEXT)
     out[n++] = t->next;
-  if (t->conf2 & 2)
+  if (t->conf2 & SIFT_HAS_NEXT2)
     out[n++] = t->next2;
 
-  // a chain entry was written before the pop end was visible, the speculative entry of its second child names the other reading
-  if (t->conf == SIFT_CHAIN && (t->conf2 & 2)) {
+  // a chain entry has room for one of the two readings of its second child, the speculative entry of that child holds the other
+  if (t->conf == SIFT_CHAIN && (t->conf2 & SIFT_HAS_NEXT2)) {
     STAT_EVENT(0, IPCP_SIFT_CHAIN);
     typeof(ipcp.tempo) u = sift_find(sift_line(t->next2), &set, &tag);
-    if (u && u->conf == SIFT_SPEC && (u->conf2 & 2)) {
+    if (u && u->conf == SIFT_SPEC && (u->conf2 & SIFT_HAS_NEXT2)) {
       out[n++] = u->next2;
       STAT_EVENT(0, IPCP_SIFT_CHAIN_HIT);
     }
@@ -3126,14 +2970,20 @@ static void sift_lookup(Addr line) {
   sift_send(out, n);
 }
 
+static uns sift_lv_won(const Ipcp_Sift_Lv* lv) {
+  return lv->w ? lv->b : lv->a;
+}
+
+static uns sift_lv_lost(const Ipcp_Sift_Lv* lv) {
+  return lv->w ? lv->a : lv->b;
+}
+
 /* a pop moves the winner of every level one level up, so the children of the winner of level d are its old sibling and the winner of level d plus 1 */
 static void sift_seq(void) {
   const Ipcp_Sift_Lv* q = ipcp.sf_q;
   uns k = ipcp.sf_qk;
   uns s = ipcp.sf_seq++;
   uns set, tag;
-#define SIFT_W(d) (q[d].w ? q[d].b : q[d].a)
-#define SIFT_L(d) (q[d].w ? q[d].a : q[d].b)
 
   if (!sift_on()) {
     ipcp.sf_busy = FALSE;
@@ -3144,13 +2994,13 @@ static void sift_seq(void) {
   if (s == 0) {
     if (ipcp.sf_root_valid)
       sift_drop(ipcp.sf_root);
-    ipcp.sf_root = SIFT_W(0);
+    ipcp.sf_root = sift_lv_won(&q[0]);
     ipcp.sf_root_valid = TRUE;
     return;
   }
 
   if (s + 1 < k) {
-    sift_put(SIFT_W(s - 1), SIFT_L(s - 1), SIFT_W(s), SIFT_PLAIN);
+    sift_put(sift_lv_won(&q[s - 1]), sift_lv_lost(&q[s - 1]), sift_lv_won(&q[s]), SIFT_PLAIN);
     return;
   }
 
@@ -3159,15 +3009,16 @@ static void sift_seq(void) {
 
   if (!ipcp.sf_qx_valid) {
     if (k >= 2)
-      sift_put(SIFT_W(last - 1), SIFT_L(last - 1), SIFT_W(last), SIFT_PLAIN);
+      sift_put(sift_lv_won(&q[last - 1]), sift_lv_lost(&q[last - 1]), sift_lv_won(&q[last]), SIFT_PLAIN);
     ipcp.sf_busy = FALSE;
     return;
   }
 
   if (step == 0) {
     uns leaf = q[last].leaf;
+
     if (leaf == SIFT_LEAF_UNKNOWN) {
-      typeof(ipcp.tempo) t = sift_find(sift_line(SIFT_W(last)), &set, &tag);
+      typeof(ipcp.tempo) t = sift_find(sift_line(sift_lv_won(&q[last])), &set, &tag);
       leaf = t && t->conf == SIFT_PLAIN && t->conf2 ? SIFT_LEAF_KIDS : SIFT_LEAF_NONE;
     }
     ipcp.sf_qleaf = leaf == SIFT_LEAF_NONE;
@@ -3177,25 +3028,27 @@ static void sift_seq(void) {
 
   if (step == 1) {
     if (k >= 2)
-      sift_put(SIFT_W(last - 1), SIFT_L(last - 1), ipcp.sf_qleaf ? SIFT_W(last) : ipcp.sf_qx, ipcp.sf_qleaf ? SIFT_CHAIN : SIFT_PLAIN);
+      sift_put(sift_lv_won(&q[last - 1]), sift_lv_lost(&q[last - 1]), ipcp.sf_qleaf ? sift_lv_won(&q[last]) : ipcp.sf_qx,
+               ipcp.sf_qleaf ? SIFT_CHAIN : SIFT_PLAIN);
     return;
   }
 
   // a leaf pair hides whether the element swapped with its winner, both readings are written as speculative
   if (step == 2 && ipcp.sf_qleaf) {
-    sift_put(SIFT_W(last), SIFT_L(last), ipcp.sf_qx, SIFT_SPEC);
+    sift_put(sift_lv_won(&q[last]), sift_lv_lost(&q[last]), ipcp.sf_qx, SIFT_SPEC);
     return;
   }
 
   sift_put(ipcp.sf_qx, q[last].a, q[last].b, ipcp.sf_qleaf ? SIFT_SPEC : SIFT_PLAIN);
   ipcp.sf_busy = FALSE;
-#undef SIFT_W
-#undef SIFT_L
 }
+
+#define SIFT_CAND_VOTE 2
+#define SIFT_CAND_MAX 3
 
 static void sift_pop_close(void) {
   STAT_EVENT(0, IPCP_SIFT_POP);
-  if (ipcp.sf_cand.valid && ipcp.sf_cand.count >= 2 && !ipcp.sf_cand.bad)
+  if (ipcp.sf_cand.valid && ipcp.sf_cand.count >= SIFT_CAND_VOTE && !ipcp.sf_cand.bad)
     sift_vote(&ipcp.sf_dx, &ipcp.sf_dx_vote, ipcp.sf_cand.sig);
   ipcp.sf_cand.valid = FALSE;
 
@@ -3222,18 +3075,37 @@ static void sift_pop_close(void) {
   ipcp.sf_x_valid = FALSE;
 }
 
+static void sift_order_vote(uns s) {
+  Flag was = ipcp.sf_order >= SIFT_VOTE_ON;
+
+  if (s == 0)
+    ipcp.sf_order = MIN2(ipcp.sf_order + 1, SIFT_VOTE_MAX);
+  else
+    ipcp.sf_order -= ipcp.sf_order > 0;
+
+  if (was != (ipcp.sf_order >= SIFT_VOTE_ON))
+    STAT_EVENT(0, IPCP_SIFT_ROLE_FLIP);
+}
+
+static uns sift_level_leaf(uns low) {
+  // a pair whose children would start past the heap end is a leaf
+  uns kids = low_line((Addr)2 * low + ipcp.sf_c);
+
+  if (dbl_sext(low_line((Addr)kids - ipcp.sf_end)) > 0)
+    return SIFT_LEAF_NONE;
+
+  if (dbl_sext(low_line((Addr)kids + DBL_SLACK - ipcp.sf_end)) < 0)
+    return SIFT_LEAF_KIDS;
+
+  return SIFT_LEAF_UNKNOWN;
+}
+
 static void sift_array(uns s, uns a1, uns low) {
   int64 d = dbl_sext(low_line((Addr)low - 2 * (Addr)ipcp.sf_walk - ipcp.sf_c));
   Flag span = ipcp.sf_walk_valid && d >= 0 && d <= DBL_SLACK;
 
   if (span && dbl_far(low, ipcp.sf_walk) && !ipcp.sf_ord_seen) {
-    Flag was = ipcp.sf_order >= SIFT_VOTE_ON;
-    if (s == 0)
-      ipcp.sf_order = MIN2(ipcp.sf_order + 1, SIFT_VOTE_MAX);
-    else
-      ipcp.sf_order -= ipcp.sf_order > 0;
-    if (was != (ipcp.sf_order >= SIFT_VOTE_ON))
-      STAT_EVENT(0, IPCP_SIFT_ROLE_FLIP);
+    sift_order_vote(s);
     // one vote per level, the array pc that loads the line second does not vote
     ipcp.sf_ord_seen = TRUE;
   }
@@ -3262,15 +3134,7 @@ static void sift_array(uns s, uns a1, uns low) {
     return;
   }
 
-  // a pair whose children would start past the heap end is a leaf
-  uns kids = low_line((Addr)2 * low + ipcp.sf_c);
-  uns leaf = SIFT_LEAF_UNKNOWN;
-
-  if (dbl_sext(low_line((Addr)kids - ipcp.sf_end)) > 0)
-    leaf = SIFT_LEAF_NONE;
-  else if (dbl_sext(low_line((Addr)kids + DBL_SLACK - ipcp.sf_end)) < 0)
-    leaf = SIFT_LEAF_KIDS;
-
+  uns leaf = sift_level_leaf(low);
   ipcp.sf_lv[ipcp.sf_n++] = (Ipcp_Sift_Lv){.leaf = leaf};
   STAT_EVENT(0, IPCP_SIFT_LEVEL);
 }
@@ -3290,6 +3154,7 @@ static void sift_message(Addr line, Flag second, Ipcp_Event ev) {
   uns i = 0;
   while (i < ipcp.sf_n && (second ? ipcp.sf_lv[i].vb : ipcp.sf_lv[i].va))
     i++;
+
   if (i == ipcp.sf_n) {
     STAT_EVENT(0, IPCP_SIFT_ORPHAN);
     return;
@@ -3321,18 +3186,19 @@ static void sift_other(Addr line, uns low, uns sig) {
     return;
 
   for (uns i = ipcp.sf_n; i-- > 0;) {
-    if (ipcp.sf_lv[i].vb && ipcp.sf_lv[i].b == stored) {
-      if (sift_vote(&ipcp.sf_rl, &ipcp.sf_rl_vote, sig))
-        ipcp.sf_lv[i].w = TRUE;
-      break;
-    }
+    if (!ipcp.sf_lv[i].vb || ipcp.sf_lv[i].b != stored)
+      continue;
+
+    if (sift_vote(&ipcp.sf_rl, &ipcp.sf_rl_vote, sig))
+      ipcp.sf_lv[i].w = TRUE;
+    break;
   }
 
   if (ipcp.sf_arr_valid && sift_above(sig, ipcp.sf_arr)) {
     if (!ipcp.sf_cand.valid)
       ipcp.sf_cand = (typeof(ipcp.sf_cand)){.valid = TRUE, .sig = sig, .line = stored, .count = 1};
     else if (ipcp.sf_cand.sig == sig && ipcp.sf_cand.line == stored)
-      ipcp.sf_cand.count = MIN2(ipcp.sf_cand.count + 1, 3);
+      ipcp.sf_cand.count = MIN2(ipcp.sf_cand.count + 1, SIFT_CAND_MAX);
     else if (ipcp.sf_cand.sig == sig)
       ipcp.sf_cand.bad = TRUE;
   }
@@ -3393,6 +3259,7 @@ static void sift_access(Addr line_addr, Addr pc, Ipcp_Event ev) {
   // the 16 bit hash aliases other pcs, only a load on the armed step of the walk latches its pc
   for (uns i = 0; i < DBL_REGS; i++) {
     const typeof(ipcp.dbl[0])* r = &ipcp.dbl[i];
+
     if (r->valid && r->pc == hash && r->conf >= DBL_LOCK && r->armed && r->last == low)
       sift_latch(sig, r->c);
   }
@@ -3414,6 +3281,7 @@ static void sift_access(Addr line_addr, Addr pc, Ipcp_Event ev) {
 }
 
 #define DFAR_STEP_MAX 4095
+#define DFAR_FAR_MIN 2
 #define DFAR_STEP_NONE (-4096)
 #define DFAR_TAG_BITS 12
 #define DFAR_KEY_STEP_BITS 13
@@ -3435,12 +3303,46 @@ static uns dfar_key(uns hash, int step, uns* tag) {
 
 static void dfar_touch(typeof(&ipcp.dfar_pc[0]) e) {
   uns old = e->valid ? e->rank : IPCP_DFAR_N;
+
   for (uns i = 0; i < IPCP_DFAR_N; i++) {
     typeof(&ipcp.dfar_pc[0]) x = &ipcp.dfar_pc[i];
     if (x != e && x->valid && x->rank < old)
       x->rank++;
   }
   e->rank = 0;
+}
+
+static typeof(&ipcp.dfar_pc[0]) dfar_find(uns hash) {
+  for (uns i = 0; i < IPCP_DFAR_N; i++)
+    if (ipcp.dfar_pc[i].valid && ipcp.dfar_pc[i].pc == hash)
+      return &ipcp.dfar_pc[i];
+
+  return NULL;
+}
+
+static void dfar_alloc(uns hash, uns low) {
+  typeof(&ipcp.dfar_pc[0]) e = NULL;
+
+  for (uns i = 0; i < IPCP_DFAR_N; i++) {
+    typeof(&ipcp.dfar_pc[0]) x = &ipcp.dfar_pc[i];
+    if (!x->valid) {
+      e = x;
+      break;
+    }
+
+    if (!e || x->rank > e->rank)
+      e = x;
+  }
+
+  if (e->valid)
+    STAT_EVENT(0, IPCP_DFAR_PC_EVICT);
+  e->valid = FALSE;
+  dfar_touch(e);
+  e->valid = TRUE;
+  e->pc = hash;
+  e->last = low;
+  e->step = DFAR_STEP_NONE;
+  STAT_EVENT(0, IPCP_DFAR_PC_ALLOC);
 }
 
 static void dfar_train(uns hash, int d1, int d) {
@@ -3463,7 +3365,7 @@ static void dfar_train(uns hash, int d1, int d) {
     return;
   }
 
-  if (abs(d) < 2)
+  if (abs(d) < DFAR_FAR_MIN)
     return;
 
   if (t->conf) {
@@ -3479,6 +3381,29 @@ static void dfar_train(uns hash, int d1, int d) {
   STAT_EVENT(0, IPCP_DFAR_TAB_NEW);
 }
 
+static void dfar_issue(Addr line, Addr pc, const typeof(ipcp.dfar_tab[0])* t) {
+  int step[3] = {t->step, 0, 0};
+  uns n = 1;
+
+  if (IPCP_DFAR_DEG == 2 && t->alt)
+    step[n++] = t->step + t->alt;
+  if (IPCP_DFAR_DEG == 3) {
+    step[n++] = t->step - 1;
+    step[n++] = t->step + 1;
+  }
+
+  STAT_EVENT(0, IPCP_DFAR_TRIG);
+  uns ip_tag;
+  ipcp.cur_ip = ip_slot(pc, &ip_tag);
+
+  for (uns j = 0; j < n && !ipcp.dfar_off; j++) {
+    if (!issue(line, line + step[j], CLASS_DFAR))
+      break;
+    if (abs(step[j]) > 127)
+      STAT_EVENT(0, IPCP_DFAR_D127);
+  }
+}
+
 /* far delta class, a pc that walks objects in memory order repeats its line steps in a short cycle while its lines never repeat */
 static void dfar_access(Addr line_addr, Addr pc, Ipcp_Event ev) {
   Addr line = line_addr >> LOG2(DCACHE_LINE_SIZE);
@@ -3486,35 +3411,13 @@ static void dfar_access(Addr line_addr, Addr pc, Ipcp_Event ev) {
   uns hash = (pc ^ (pc >> 16) ^ (pc >> 32)) & 0xFFFF;
   Ipcp_Class tc = ipcp.train_class;
   Flag gated = tc == CLASS_GS || tc == CLASS_CS || tc == CLASS_PS;
-  typeof(&ipcp.dfar_pc[0]) e = NULL;
-
-  for (uns i = 0; i < IPCP_DFAR_N && !e; i++)
-    if (ipcp.dfar_pc[i].valid && ipcp.dfar_pc[i].pc == hash)
-      e = &ipcp.dfar_pc[i];
+  typeof(&ipcp.dfar_pc[0]) e = dfar_find(hash);
 
   if (!e) {
     if (ev == EV_HIT || gated)
       return;
 
-    for (uns i = 0; i < IPCP_DFAR_N; i++) {
-      typeof(&ipcp.dfar_pc[0]) x = &ipcp.dfar_pc[i];
-      if (!x->valid) {
-        e = x;
-        break;
-      }
-      if (!e || x->rank > e->rank)
-        e = x;
-    }
-
-    if (e->valid)
-      STAT_EVENT(0, IPCP_DFAR_PC_EVICT);
-    e->valid = FALSE;
-    dfar_touch(e);
-    e->valid = TRUE;
-    e->pc = hash;
-    e->last = low;
-    e->step = DFAR_STEP_NONE;
-    STAT_EVENT(0, IPCP_DFAR_PC_ALLOC);
+    dfar_alloc(hash, low);
     return;
   }
 
@@ -3562,7 +3465,7 @@ static void dfar_access(Addr line_addr, Addr pc, Ipcp_Event ev) {
     return;
 
   STAT_EVENT(0, IPCP_DFAR_CONF_OK);
-  if (abs(t->step) < 2) {
+  if (abs(t->step) < DFAR_FAR_MIN) {
     STAT_EVENT(0, IPCP_DFAR_NEAR);
     return;
   }
@@ -3574,26 +3477,11 @@ static void dfar_access(Addr line_addr, Addr pc, Ipcp_Event ev) {
     return;
   }
 
-  int step[3] = {t->step, 0, 0};
-  uns n = 1;
-  if (IPCP_DFAR_DEG == 2 && t->alt)
-    step[n++] = t->step + t->alt;
-  if (IPCP_DFAR_DEG == 3) {
-    step[n++] = t->step - 1;
-    step[n++] = t->step + 1;
-  }
-
-  STAT_EVENT(0, IPCP_DFAR_TRIG);
-  uns ip_tag;
-  ipcp.cur_ip = ip_slot(pc, &ip_tag);
-
-  for (uns j = 0; j < n && !ipcp.dfar_off; j++) {
-    if (!issue(line, line + step[j], CLASS_DFAR))
-      break;
-    if (abs(step[j]) > 127)
-      STAT_EVENT(0, IPCP_DFAR_D127);
-  }
+  dfar_issue(line, pc, t);
 }
+
+#define AFP_TICK_MASK 0xFFFF
+#define AFP_POOR_DIV 4
 
 static uns afp_hash(Addr pc) {
   return (pc ^ (pc >> 16) ^ (pc >> 32)) & 0xFFFF;
@@ -3612,9 +3500,9 @@ static Flag afp_held(Addr line) {
   return ipcp.afp_filt[line % LAB4_AFP_FILT] == ((line / LAB4_AFP_FILT) & AFP_TAG_MASK);
 }
 
-/* read at the top of a dcache hook, before afp_access writes the first touch filter */
 static void afp_peek(Addr line_addr) {
   ipcp.afp_first = !afp_held(line_addr >> LOG2(DCACHE_LINE_SIZE));
+  // ipcp_feedback sets afp_use for this call, so the reset runs before it
   ipcp.afp_use = AFP_OWN_NONE;
 }
 
@@ -3676,7 +3564,7 @@ static void afp_close(uns k, Addr line) {
 
   if (a->sent >= AFP_WINDOW) {
     a->owned = 0;
-    Flag poor = 4 * a->used < a->sent;
+    Flag poor = AFP_POOR_DIV * a->used < a->sent;
     if (poor && a->raised) {
       STAT_EVENT(0, IPCP_AFP_FREE);
       a->valid = FALSE;
@@ -3709,42 +3597,57 @@ static void afp_close(uns k, Addr line) {
   }
 }
 
+static Flag afp_stride_trained(void) {
+  Ipcp_Class tc = ipcp.train_class;
+  return tc == CLASS_GS || tc == CLASS_CS || tc == CLASS_PS;
+}
+
+static void afp_timer(void) {
+  ipcp.afp_bar_tick = (ipcp.afp_bar_tick + 1) & AFP_TICK_MASK;
+  if (ipcp.afp_bar_tick)
+    return;
+
+  // lab4_afp_age, a score is the uses of the last few timer periods, an anchor without recent uses becomes replaceable
+  for (uns k = 0; LAB4_AFP_AGE && k < LAB4_AFP_N; k++)
+    ipcp.afp_an[k].score /= 2;
+
+  for (uns i = 0; i < AFP_CAND; i++) {
+    if (ipcp.afp_cand[i].wait > 1) {
+      ipcp.afp_cand[i].wait--;
+      continue;
+    }
+
+    if (ipcp.afp_cand[i].barred)
+      STAT_EVENT(0, IPCP_AFP_BAR);
+    ipcp.afp_cand[i].barred = FALSE;
+  }
+}
+
+static void afp_own_check(void) {
+  if (!LAB4_AFP_OWN || ipcp.afp_use == AFP_OWN_NONE)
+    return;
+
+  typeof(ipcp.afp_an[0])* u = &ipcp.afp_an[ipcp.afp_use];
+
+  if (u->valid && afp_stride_trained()) {
+    u->owned = MIN2(u->owned + 1, AFP_CNT_MAX);
+    STAT_EVENT(0, IPCP_AFP_OWN_USE);
+  }
+
+  // the lines belong to the stride and stream classes, afp only takes their queue slots
+  if (u->valid && u->used >= LAB4_AFP_OWN_MIN && 100 * u->owned > LAB4_AFP_OWN * u->used)
+    afp_own_free(u);
+  ipcp.afp_use = AFP_OWN_NONE;
+}
+
 /* call after ipcp_train, the ring records whether train_class owns the line */
 static void afp_access(Addr line_addr, Addr pc) {
   Addr line = line_addr >> LOG2(DCACHE_LINE_SIZE);
   uns hash = afp_hash(pc);
   Flag first = ipcp.afp_first;
 
-  ipcp.afp_bar_tick = (ipcp.afp_bar_tick + 1) & 0xFFFF;
-  if (!ipcp.afp_bar_tick) {
-    // lab4_afp_age, a score is the uses of the last few timer periods, an anchor that stopped paying becomes replaceable
-    for (uns k = 0; LAB4_AFP_AGE && k < LAB4_AFP_N; k++)
-      ipcp.afp_an[k].score /= 2;
-    for (uns i = 0; i < AFP_CAND; i++) {
-      if (ipcp.afp_cand[i].wait > 1) {
-        ipcp.afp_cand[i].wait--;
-        continue;
-      }
-      if (ipcp.afp_cand[i].barred)
-        STAT_EVENT(0, IPCP_AFP_BAR);
-      ipcp.afp_cand[i].barred = FALSE;
-    }
-  }
-
-  if (LAB4_AFP_OWN && ipcp.afp_use != AFP_OWN_NONE) {
-    typeof(ipcp.afp_an[0])* u = &ipcp.afp_an[ipcp.afp_use];
-    Ipcp_Class tc = ipcp.train_class;
-
-    if (u->valid && (tc == CLASS_GS || tc == CLASS_CS || tc == CLASS_PS)) {
-      u->owned = MIN2(u->owned + 1, AFP_CNT_MAX);
-      STAT_EVENT(0, IPCP_AFP_OWN_USE);
-    }
-
-    // the lines belong to the stride and stream classes, afp only takes their queue slots
-    if (u->valid && u->used >= LAB4_AFP_OWN_MIN && 100 * u->owned > LAB4_AFP_OWN * u->used)
-      afp_own_free(u);
-    ipcp.afp_use = AFP_OWN_NONE;
-  }
+  afp_timer();
+  afp_own_check();
 
   for (uns k = 0; k < LAB4_AFP_N; k++) {
     typeof(ipcp.afp_an[0])* a = &ipcp.afp_an[k];
@@ -3767,9 +3670,7 @@ static void afp_access(Addr line_addr, Addr pc) {
     afp_close(own, line);
 
   ipcp.afp_filt[line % LAB4_AFP_FILT] = (line / LAB4_AFP_FILT) & AFP_TAG_MASK;
-
-  Ipcp_Class tc = ipcp.train_class;
-  ipcp.afp_ring[ipcp.afp_ring_head] = (typeof(ipcp.afp_ring[0])){hash, afp_low(line), tc == CLASS_GS || tc == CLASS_CS || tc == CLASS_PS};
+  ipcp.afp_ring[ipcp.afp_ring_head] = (typeof(ipcp.afp_ring[0])){hash, afp_low(line), afp_stride_trained()};
   ipcp.afp_ring_head = (ipcp.afp_ring_head + 1) % AFP_RING;
   ipcp.afp_ring_n = MIN2(ipcp.afp_ring_n + 1, AFP_RING);
 }
@@ -3796,10 +3697,15 @@ static void afp_install(typeof(ipcp.afp_cand[0])* c, uns from, int64 d) {
   if (v < 0)
     return;
 
-  // the nominated first touch opens the first generation, an anchor without a line would cost 16 more valid bits
   typeof(ipcp.afp_an[0])* a = &ipcp.afp_an[v];
-  // lab4_afp_age, a new anchor holds its slot until the first halving instead of until the next install
-  *a = (typeof(*a)){.valid = TRUE, .pc = c->pc, .line = from, .score = LAB4_AFP_AGE ? AFP_NOM : 0};
+  *a = (typeof(*a)){
+    .valid = TRUE,
+    .pc = c->pc,
+    // the nominated first touch opens the first generation, an anchor without a line would cost 16 more valid bits
+    .line = from,
+    // lab4_afp_age, a new anchor holds its slot until the first halving instead of until the next install
+    .score = LAB4_AFP_AGE ? AFP_NOM : 0
+  };
   a->fp[d + AFP_REACH] = TRUE;
   STAT_EVENT(0, IPCP_AFP_INSTALL);
 }
@@ -3867,6 +3773,7 @@ static void afp_drain(Addr line_addr) {
     STAT_EVENT(0, IPCP_AFP_RING_WAIT);
     return;
   }
+
   if (100 * (uns)__builtin_popcountll(ipcp.q_hist) > LAB4_AFP_QMAX * 64) {
     STAT_EVENT(0, IPCP_AFP_PAUSED);
     return;
@@ -3930,8 +3837,7 @@ void pref_ipcp_dl0_miss(Addr line_addr, Addr load_pc) {
     return;
 
   afp_access(line_addr, load_pc);
-  if (IPCP_TEMPO)
-    ipcp_tempo(line_addr, load_pc);
+  ipcp_tempo(line_addr, load_pc);
   spat_access(line_addr, load_pc);
   dbl_access(line_addr, load_pc, EV_MISS);
   dfar_access(line_addr, load_pc, EV_MISS);
@@ -3976,8 +3882,7 @@ void pref_ipcp_dl0_pref_hit(Addr line_addr, Addr load_pc) {
   afp_access(line_addr, load_pc);
 
   // prefetched hits train the table too, a hidden miss still belongs to the miss sequence
-  if (IPCP_TEMPO)
-    ipcp_tempo(line_addr, load_pc);
+  ipcp_tempo(line_addr, load_pc);
   spat_access(line_addr, load_pc);
   dbl_access(line_addr, load_pc, EV_PREF_HIT);
   dfar_access(line_addr, load_pc, EV_PREF_HIT);

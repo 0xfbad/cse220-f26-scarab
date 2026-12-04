@@ -11,7 +11,7 @@
 #include "prefetcher/pref_lab4_util.h"
 #include "statistics.h"
 
-static uns64* seen[2]; // the older half is cleared every lab4_seen_period adds, a set bit means the line is likely in the dcache
+static uns64* seen[2]; // two halves so a clear keeps the lines of the last lab4_seen_period adds
 static uns seen_cur, seen_adds;
 
 static uns seen_index(Addr line) {
@@ -43,9 +43,10 @@ Flag lab4_seen_test(Addr line) {
   return ((seen[0][i / 64] | seen[1][i / 64]) >> (i % 64)) & 1;
 }
 
-// an llc hit leaves an empty way, holes over mlc traffic separate llc hits from dram misses
+#define HOLE_SHARE_MAX 400
+
 static uns hole_empty, hole_seen, hole_share;
-static uns hole_raw; // share of the last closed window, 0 to 400, written only while lab4_hole_band_pct is set
+static uns hole_raw;
 // the share starts at 0 and reads as dram bound until the first window closes, the mlc next line window waits for it
 static Flag hole_ready;
 static uns16 cold_n, cold_new;
@@ -53,17 +54,17 @@ static uns8 cold_share;
 
 #define QUIET_EVENT_MAX 511
 
-static uns16 quiet_trains; // ipcp trains of the open window
-static uns quiet_events, quiet_streak; // mlc events of the open window, closed windows in a row under the cut
+static uns16 quiet_trains; // the wrap of the uns16 closes a window of 65536 ipcp trains
+static uns quiet_mlc_events, quiet_streak;
 static Flag quiet_on; // opens the ipcp class throttle
 
 static void quiet_event(void) {
   STAT_EVENT(0, IPCP_QUIET_EVENT);
-  if (quiet_events < QUIET_EVENT_MAX)
-    quiet_events++;
+  if (quiet_mlc_events < QUIET_EVENT_MAX)
+    quiet_mlc_events++;
 }
 
-// throttled is the class throttle before the bit
+// throttled is the class throttle before the quiet bit opens it
 void lab4_quiet_train(Flag throttled) {
   if (quiet_on) {
     STAT_EVENT(0, IPCP_QUIET_TRAIN);
@@ -74,7 +75,7 @@ void lab4_quiet_train(Flag throttled) {
   if (++quiet_trains)
     return;
 
-  Flag under = quiet_events < IPCP_QUIET_CUT;
+  Flag under = quiet_mlc_events < IPCP_QUIET_CUT;
   quiet_streak = under ? MIN2(quiet_streak + 1, IPCP_QUIET_M) : 0;
   Flag on = quiet_streak >= IPCP_QUIET_M;
 
@@ -85,8 +86,9 @@ void lab4_quiet_train(Flag throttled) {
     STAT_EVENT(0, IPCP_QUIET_SET);
   if (on != quiet_on)
     STAT_EVENT(0, IPCP_QUIET_FLIP);
+
   quiet_on = on;
-  quiet_events = 0;
+  quiet_mlc_events = 0;
 }
 
 Flag lab4_quiet(void) {
@@ -98,6 +100,7 @@ void lab4_hole_fill(Addr evicted) {
     return;
 
   STAT_EVENT(0, LAB4_HOLE_FILLS);
+  // an llc hit leaves an empty way, a fill with no victim took one
   if (!evicted) {
     hole_empty++;
     STAT_EVENT(0, LAB4_HOLE_EMPTY);
@@ -113,7 +116,7 @@ void lab4_hole_seen(void) {
   if (++hole_seen < LAB4_HOLE_WINDOW)
     return;
 
-  uns raw = MIN2(400, 100 * hole_empty / hole_seen);
+  uns raw = MIN2(HOLE_SHARE_MAX, 100 * hole_empty / hole_seen);
   hole_share = (3 * hole_share + raw) / 4;
   if (LAB4_HOLE_BAND_PCT)
     hole_raw = raw;
@@ -130,6 +133,23 @@ Flag lab4_hole_low(void) {
   return LAB4_HOLE && hole_share < LAB4_HOLE_PCT && pref_ipcp_queue_share() < LAB4_HOLE_DCQ;
 }
 
+static Flag hole_cold_high(void) {
+  return LAB4_HOLE_COLD && cold_share >= LAB4_HOLE_COLD;
+}
+
+static void hole_cold_train(Flag new_page) {
+  if (!LAB4_HOLE_COLD)
+    return;
+
+  cold_new += new_page;
+  if (++cold_n < LAB4_HOLE_GUARD_WINDOW)
+    return;
+
+  uns pct = 100 * (uns)cold_new / cold_n;
+  cold_share = (3 * (uns)cold_share + pct + 2) / 4;
+  cold_n = cold_new = 0;
+}
+
 void lab4_hole_guard_train(Flag new_page) {
   if (!LAB4_HOLE)
     return;
@@ -138,19 +158,11 @@ void lab4_hole_guard_train(Flag new_page) {
   if (new_page)
     STAT_EVENT(0, LAB4_HOLE_COLD_NEW);
 
-  if (LAB4_HOLE_COLD) {
-    cold_new += new_page;
-    if (++cold_n >= LAB4_HOLE_GUARD_WINDOW) {
-      uns pct = 100 * (uns)cold_new / cold_n;
-      cold_share = (3 * (uns)cold_share + pct + 2) / 4;
-      cold_n = cold_new = 0;
-    }
-  }
-
+  hole_cold_train(new_page);
   if (!lab4_hole_low())
     return;
 
-  if (LAB4_HOLE_COLD && cold_share >= LAB4_HOLE_COLD)
+  if (hole_cold_high())
     STAT_EVENT(0, LAB4_HOLE_LOW_COLD);
   if (!lab4_hole_guard_allow(1))
     STAT_EVENT(0, LAB4_HOLE_GUARD_VETO);
@@ -160,7 +172,7 @@ Flag lab4_hole_guard_allow(uns bit) {
   if (!(LAB4_HOLE_GUARD_MASK & bit))
     return TRUE;
 
-  if (LAB4_HOLE_COLD && cold_share >= LAB4_HOLE_COLD)
+  if (hole_cold_high())
     return FALSE;
 
   return TRUE;
@@ -180,21 +192,24 @@ Flag lab4_hole_band(uns bit) {
 uns lab4_hole_drop(Flag spp) {
   if (!lab4_hole_low() || !lab4_hole_guard_allow(spp ? 1 : 2))
     return 0;
+
   return spp ? LAB4_HOLE : LAB4_HOLE_PMP;
 }
 
-// pc b misses on the line of pc a shifted left by s plus c plus up to 2 to the s, s from 2 to 4, a burst covers that window
+// pc b misses on the line of pc a shifted left by s plus c plus up to 2 to the s, a burst covers that window
 #define SC_RING 4      /* demand mlc misses kept as trigger candidates */
-#define SC_PAIRS 8     /* vote entries */
-#define SC_TRIGS 4     /* issue entries */
-#define SC_WAYS 3      /* windows of an issue entry, a buffer that wraps has two */
+#define SC_PAIRS 8
+#define SC_TRIGS 4
+#define SC_WAYS 3      /* windows of a trigger, a buffer that wraps has two */
 #define SC_SHIFTS 3
 #define SC_SHIFT_MIN 2
 #define SC_LOCK 4      /* agreeing samples in a row that fix a shift */
-#define SC_CONF 2      /* window confidence that issues */
+#define SC_CONF_ISSUE 2
 #define SC_CONF_MAX 7
+#define SC_AGE_TRAINS 1024
 #define SC_JUMP 16     /* lines pc a must move between two votes, two streams fit a shift too */
 #define SC_SPAN_MIN 64 /* lines past the range of a window that still pick it */
+#define SC_SPAN_SHIFT 4
 #define SC_PC_BITS 12
 #define SC_LINE_BITS 58
 #define SC_LINE_MASK N_BIT_MASK(SC_LINE_BITS)
@@ -235,8 +250,8 @@ typedef struct {
   Scale_Win w[SC_WAYS];
   uns32 hist; /* a bit per burst, newest lowest, set when one of its lines was used, nothing issues on it */
   uns8 nhist;
-  Addr base[SC_BASES]; /* first line of the last bursts */
-  Flag pend[SC_BASES]; /* no line of that burst was used yet */
+  Addr base[SC_BASES];
+  Flag pend[SC_BASES]; /* no line of the burst at that base was used yet */
 } Scale_Trig;
 
 typedef struct {
@@ -251,9 +266,9 @@ typedef struct {
   uns8 len; /* 0 is the empty slot */
 } Scale_Fill;
 
-// both lists keep their entries in the order they came in, the valid ones first, a removed entry closes the gap
 static struct {
   Scale_Ev ring[SC_RING]; /* newest first */
+  // pair and trig keep their entries in the order they came in, the valid ones first, a removed entry closes the gap
   Scale_Pair pair[SC_PAIRS];
   Scale_Trig trig[SC_TRIGS];
   uns16 clock; /* 10 bits */
@@ -275,6 +290,10 @@ static int64 scale_sext(uns64 x) {
 
 static int64 scale_abs(int64 x) {
   return x < 0 ? -x : x;
+}
+
+static Addr scale_off(Addr line, Addr base) {
+  return (line - base) & SC_LINE_MASK;
 }
 
 // first is FALSE once a pair of this train was touched, those keep rank 0 together
@@ -332,7 +351,6 @@ static uns scale_trig_best(const Scale_Trig* t) {
   return best;
 }
 
-// a full table gives up the entry whose best window is weakest
 static Scale_Trig* scale_trig_get(uns16 a, uns s) {
   Scale_Trig* t = scale_trig_find(a);
   if (t)
@@ -372,6 +390,7 @@ static void scale_sample(Scale_Trig* t, int64 d, Addr la) {
       x->c = d;
     else if (off > w)
       x->c = scale_sext((uns64)(d - w));
+
     x->conf = MIN2(SC_CONF_MAX, x->conf + 1);
     x->alo = MIN2(x->alo, la);
     x->ahi = MAX2(x->ahi, la);
@@ -390,23 +409,47 @@ static void scale_sample(Scale_Trig* t, int64 d, Addr la) {
     *x = (Scale_Win){.c = d, .conf = 1, .alo = la, .ahi = la, .ref = TRUE};
 }
 
+// a window nothing confirmed for SC_AGE_TRAINS trains loses a step, a buffer that moved leaves its windows dead
+static void scale_age(void) {
+  scale.clock = (scale.clock + 1) & (SC_AGE_TRAINS - 1);
+  if (scale.clock)
+    return;
+
+  for (uns i = 0; i < SC_TRIGS && scale.trig[i].valid; i++) {
+    for (uns k = 0; k < SC_WAYS; k++) {
+      Scale_Win* x = &scale.trig[i].w[k];
+      if (!x->ref && x->conf)
+        x->conf--;
+      x->ref = FALSE;
+    }
+  }
+}
+
+static void scale_vote(Scale_Pair* e, Addr la, Addr line) {
+  Flag moved = !e->run[0] || scale_abs((int64)la - (int64)e->la) >= SC_JUMP;
+  e->la = la;
+  if (!moved)
+    return;
+
+  for (uns k = 0; k < SC_SHIFTS && !e->s; k++) {
+    uns s = SC_SHIFT_MIN + k;
+    int64 d = scale_sext(line - (la << s));
+    e->run[k] = e->run[k] && scale_abs(d - e->d[k]) <= (1 << s) ? e->run[k] + 1 : 1;
+    e->d[k] = d;
+
+    if (e->run[k] > SC_LOCK) {
+      e->s = s;
+      STAT_EVENT(0, LAB4_SCALE_LOCK);
+    }
+  }
+}
+
 // line is a demand mlc miss of pc or the first use of a burst line, which hid a miss
 static void scale_train(Addr pc, Addr line) {
   uns16 b = scale_pch(pc);
   Flag first = TRUE;
 
-  // a window nothing confirmed for 1024 trains loses a step, a buffer that moved leaves its windows dead
-  scale.clock = (scale.clock + 1) & 1023;
-  if (!scale.clock) {
-    for (uns i = 0; i < SC_TRIGS && scale.trig[i].valid; i++) {
-      for (uns k = 0; k < SC_WAYS; k++) {
-        Scale_Win* x = &scale.trig[i].w[k];
-        if (!x->ref && x->conf)
-          x->conf--;
-        x->ref = FALSE;
-      }
-    }
-  }
+  scale_age();
 
   for (uns i = 0; i < SC_RING; i++) {
     uns16 a = scale.ring[i].pc;
@@ -422,27 +465,10 @@ static void scale_train(Addr pc, Addr line) {
     if (!e)
       continue;
 
-    if (!e->s) {
-      Flag moved = !e->run[0] || scale_abs((int64)la - (int64)e->la) >= SC_JUMP;
-      e->la = la;
-      if (!moved)
-        continue;
-
-      for (uns k = 0; k < SC_SHIFTS && !e->s; k++) {
-        uns s = SC_SHIFT_MIN + k;
-        int64 d = scale_sext(line - (la << s));
-        e->run[k] = e->run[k] && scale_abs(d - e->d[k]) <= (1 << s) ? e->run[k] + 1 : 1;
-        e->d[k] = d;
-
-        if (e->run[k] > SC_LOCK) {
-          e->s = s;
-          STAT_EVENT(0, LAB4_SCALE_LOCK);
-        }
-      }
-
-      if (!e->s)
-        continue;
-    }
+    if (!e->s)
+      scale_vote(e, la, line);
+    if (!e->s)
+      continue;
 
     Scale_Trig* t = scale_trig_get(a, e->s);
     if (t->s == e->s)
@@ -460,10 +486,10 @@ static int scale_window(const Scale_Trig* t, Addr line) {
 
   for (int k = 0; k < SC_WAYS; k++) {
     const Scale_Win* x = &t->w[k];
-    if (x->conf < SC_CONF)
+    if (x->conf < SC_CONF_ISSUE)
       continue;
 
-    int64 m = MAX2((int64)SC_SPAN_MIN, (int64)((x->ahi - x->alo) >> 4));
+    int64 m = MAX2((int64)SC_SPAN_MIN, (int64)((x->ahi - x->alo) >> SC_SPAN_SHIFT));
     if ((int64)line < (int64)x->alo - m || (int64)line > (int64)x->ahi + m)
       continue;
 
@@ -487,20 +513,28 @@ static uns scale_burst_len(const Scale_Trig* t) {
 
 static int scale_fill_find(Addr line) {
   for (int i = 0; i < SC_FILLS; i++)
-    if (((line - scale.fill[i].base) & SC_LINE_MASK) < scale.fill[i].len)
+    if (scale_off(line, scale.fill[i].base) < scale.fill[i].len)
       return i;
   return -1;
+}
+
+static Addr scale_burst_line(void) {
+  return (scale.fill[0].base + scale.burst_i) & SC_LINE_MASK;
+}
+
+static uns scale_part_end(uns part) {
+  return MIN2(scale.fill[0].len, (part + 1) * SC_PART);
 }
 
 void lab4_scale_host(uns bit) {
   scale.hosts |= bit;
 }
 
-// a latch that saw a dcache miss inside its window means the core issued the pair together and fetched the target itself
 void lab4_scale_miss(Addr line, Addr pc) {
   ASSERTM(0, scale.hosts == 3, "the scaled pair class needs spp and pmp at the mlc\n");
   scale.use = FALSE;
   scale.burst_i = scale.fill[0].len;
+
   if (!pc)
     return;
 
@@ -535,6 +569,8 @@ void lab4_scale_miss(Addr line, Addr pc) {
 
   if (!latched)
     STAT_EVENT(0, LAB4_SCALE_NOLATCH);
+
+  // a latch that saw a dcache miss inside its window means the core issued the pair together and fetched the target itself
   if (cancelled) {
     STAT_EVENT(0, LAB4_SCALE_CANCEL);
     return;
@@ -562,9 +598,9 @@ void lab4_scale_miss(Addr line, Addr pc) {
 
 // part 0 is spp with the first SC_PART lines, part 1 is pmp with the rest, both in the umlc_miss hooks of the same miss
 Flag lab4_scale_next(uns part, Addr* line) {
-  uns end = MIN2(scale.fill[0].len, (part + 1) * SC_PART);
+  uns end = scale_part_end(part);
   while (scale.burst_i < end) {
-    Addr l = (scale.fill[0].base + scale.burst_i) & SC_LINE_MASK;
+    Addr l = scale_burst_line();
     // no request can carry the line
     if (!l || l >> SC_ADDR_BITS) {
       STAT_EVENT(0, LAB4_SCALE_BAD_LINE);
@@ -579,30 +615,29 @@ Flag lab4_scale_next(uns part, Addr* line) {
   return FALSE;
 }
 
-// a refusal ends the part, the inserts of this cycle or the queue are used up
 void lab4_scale_queued(Flag queued) {
   if (queued) {
     STAT_EVENT(0, LAB4_SCALE_LINES);
     if (scale.burst_i >= SC_PART)
       STAT_EVENT(0, LAB4_SCALE_LINES_PMP);
-    if (lab4_seen_test((scale.fill[0].base + scale.burst_i) & SC_LINE_MASK))
+    if (lab4_seen_test(scale_burst_line()))
       STAT_EVENT(0, LAB4_SCALE_LINES_SEEN);
     scale.burst_i++;
     return;
   }
 
-  uns end = MIN2(scale.fill[0].len, (scale.burst_i / SC_PART + 1) * SC_PART);
+  // a refusal ends the part, the inserts of this cycle or the queue are used up
+  uns end = scale_part_end(scale.burst_i / SC_PART);
   INC_STAT_EVENT(0, LAB4_SCALE_QF, end - scale.burst_i);
   scale.burst_i = end;
 }
 
-// umlc_pref_hit has no pc of the demand, the umlc_hit of the same access trains
 Flag lab4_scale_used(Addr line) {
   int f = scale_fill_find(line);
   if (f < 0)
     return FALSE;
 
-  uns pos = LAB4_SCALE_SKIP + (uns)((line - scale.fill[f].base) & SC_LINE_MASK);
+  uns pos = LAB4_SCALE_SKIP + (uns)scale_off(line, scale.fill[f].base);
   STAT_EVENT(0, LAB4_SCALE_USED);
   STAT_EVENT(0, LAB4_SCALE_USED_POS0 + MIN2(pos, SC_POS_MAX));
   scale.use = TRUE;
@@ -610,7 +645,7 @@ Flag lab4_scale_used(Addr line) {
   for (uns i = 0; i < SC_TRIGS && scale.trig[i].valid; i++) {
     Scale_Trig* t = &scale.trig[i];
     for (uns j = 0; j < SC_BASES; j++) {
-      if (!t->pend[j] || ((line - t->base[j]) & SC_LINE_MASK) >= scale_burst_len(t))
+      if (!t->pend[j] || scale_off(line, t->base[j]) >= scale_burst_len(t))
         continue;
 
       t->pend[j] = FALSE;
@@ -623,7 +658,6 @@ Flag lab4_scale_used(Addr line) {
   return TRUE;
 }
 
-// a first use of a burst line is a miss the burst hid and still a sample
 void lab4_scale_hit(Addr line, Addr pc) {
   if (!scale.use)
     return;
@@ -640,12 +674,13 @@ Flag lab4_scale_own_fill(Addr line) {
   return scale_fill_find(line) >= 0;
 }
 
-// the umlc_miss of a trigger follows the dcache miss of a son issued with it and precedes one that waits on its data, so no timer
 void lab4_scale_dl0_miss(Addr line, Addr pc) {
   line &= SC_LINE_MASK;
+
+  // the umlc_miss of a trigger follows the dcache miss of a son issued with it and precedes one that waits on its data, so no timer
   for (uns i = 0; i < SC_LATCHES; i++) {
     Scale_Latch* l = &scale.latch[i];
-    if (l->line && !l->cancelled && ((line - l->base) & SC_LINE_MASK) <= (1u << l->s)) {
+    if (l->line && !l->cancelled && scale_off(line, l->base) <= (1u << l->s)) {
       l->cancelled = TRUE;
       STAT_EVENT(0, LAB4_SCALE_LATCH_CANCEL);
     }

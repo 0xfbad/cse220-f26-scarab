@@ -24,7 +24,7 @@
 #define PC_TAG_BITS 10
 #define PTT_TAG_BITS 16
 #define SRC_NONE PMP_PPT_N
-#define SRC_INVALID 1023 /* cleared valid bit, the top code of the 10 bit src field */
+#define SRC_INVALID 1023 /* the top code of the 10 bit src field */
 
 #define GATE_MIN 16
 #define GATE_WINDOW 64
@@ -51,7 +51,7 @@ typedef struct {
 
 typedef struct {
   Addr line;
-  uns16 src; /* pc pattern table index the prediction came from */
+  uns16 src; /* pc pattern table index the prediction came from, SRC_NONE for the offset table */
 } Pmp_Pending;
 
 typedef struct {
@@ -78,7 +78,6 @@ void pref_pmp_init(HWP* hwp) {
     return;
 
   ASSERTM(0, NUM_CORES == 1, "pmp models one core\n");
-  ASSERTM(0, PMP_PPT_N && PMP_PPT_N < 0xFFFF, "pmp_ppt_n must be 1 to 65534\n");
   ASSERTM(0, PMP_PPT_N >= 512 && PMP_PPT_N < SRC_INVALID, "pmp_ppt_n must be 512 to 1022\n");
 
   hwp->hwp_info->enabled = TRUE;
@@ -165,6 +164,19 @@ static void at_retire(Pmp_At* a) {
   merge(&e->p, anchored);
 }
 
+static void pmp_gate_issued(uns16 src) {
+  if (src == SRC_NONE)
+    return;
+
+  Pmp_Pc* e = &pmp.ppt[src];
+
+  if (++e->issued < GATE_WINDOW)
+    return;
+
+  e->issued /= 2;
+  e->useful /= 2;
+}
+
 static void drain(void) {
   while (pmp.count) {
     Pmp_Pending* p = &pmp.pending[pmp.head];
@@ -175,13 +187,7 @@ static void drain(void) {
 
     STAT_EVENT(0, PMP_ISSUED);
     pmp.ptt[line % PMP_PTT_N] = (Pmp_Ptt){ptt_tag(line), p->src};
-    if (p->src != SRC_NONE) {
-      Pmp_Pc* e = &pmp.ppt[p->src];
-      if (++e->issued >= GATE_WINDOW) {
-        e->issued /= 2;
-        e->useful /= 2;
-      }
-    }
+    pmp_gate_issued(p->src);
 
     pmp.head = (pmp.head + 1) % PMP_PENDING_N;
     pmp.count--;
@@ -198,6 +204,18 @@ static void push(Addr line, uns16 src) {
   pmp.count++;
 }
 
+static Flag pmp_gate_closed(const Pmp_Pc* e) {
+  // the cold guard vetoes threshold drops but leaves the per pc gate open
+  uns gate = LAB4_HOLE_G0 && lab4_hole_low() && lab4_hole_guard_allow(4) ? 0 : PMP_GATE;
+  Flag poor = gate && e->issued >= GATE_MIN && 100 * e->useful < gate * e->issued;
+
+  if (!poor)
+    return FALSE;
+
+  pmp.gate_tick = (pmp.gate_tick + 1) % GATE_SAMPLE;
+  return pmp.gate_tick != 0;
+}
+
 static void predict(Addr region, uns trigger, Addr pc) {
   if (pref_ipcp_queue_pct() > LAB4_MLC_PAUSE_QPCT) {
     STAT_EVENT(0, LAB4_MLC_PAUSED);
@@ -209,9 +227,7 @@ static void predict(Addr region, uns trigger, Addr pc) {
   Pmp_Pc* e = &pmp.ppt[pc_index(pc)];
 
   if (e->p.cnt[0] && e->tag == pc_tag(pc) && e->p.cnt[0] >= PMP_MIN_GEN) {
-    // the cold guard vetoes threshold drops but leaves the per pc gate open
-    uns gate = LAB4_HOLE_G0 && lab4_hole_low() && lab4_hole_guard_allow(4) ? 0 : PMP_GATE;
-    if (gate && e->issued >= GATE_MIN && 100 * e->useful < gate * e->issued && (pmp.gate_tick = (pmp.gate_tick + 1) % GATE_SAMPLE)) {
+    if (pmp_gate_closed(e)) {
       STAT_EVENT(0, PMP_GATED);
       return;
     }
@@ -230,6 +246,7 @@ static void predict(Addr region, uns trigger, Addr pc) {
   for (uns dist = 1; dist < REGION_LINES; dist++) {
     for (int sign = 1; sign >= -1; sign -= 2) {
       int off = (int)trigger + sign * (int)dist;
+
       if (off < 0 || off >= REGION_LINES)
         continue;
 
@@ -257,6 +274,7 @@ static void at_touch(Pmp_At* a) {
 
   for (uns i = 0; i < PMP_AT_N; i++) {
     Pmp_At* x = &pmp.at[i];
+
     if (x != a && x->valid && x->lru <= old && (fresh || x->lru))
       x->lru++;
   }
@@ -276,6 +294,7 @@ static void pmp_train(Addr line_addr, Addr load_pc) {
 
   for (uns i = 0; i < PMP_AT_N; i++) {
     Pmp_At* a = &pmp.at[i];
+
     if (a->valid && a->region == region) {
       a->bits |= 1ULL << offset;
       at_touch(a);
@@ -297,8 +316,9 @@ static void pmp_train(Addr line_addr, Addr load_pc) {
 }
 
 void pref_pmp_umlc_miss(uns8 proc_id, Addr line_addr, Addr load_pc, uns32 global_hist) {
-  // burst lines the spp hook of this miss left over go first, under the pmp id
   Addr line;
+
+  // burst lines the spp hook of this miss left over go first, under the pmp id
   while (lab4_scale_next(1, &line))
     lab4_scale_queued(pref_addto_dest_req_queue(0, pmp.dest, line, pmp.hwp_info->id));
 

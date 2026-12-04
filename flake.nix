@@ -1,5 +1,4 @@
 {
-  # gcc 13 breaks the build
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-24.05";
 
   outputs =
@@ -8,6 +7,7 @@
       pkgs = nixpkgs.legacyPackages.x86_64-linux;
     in
     {
+      # gcc 13 breaks the build
       devShells.x86_64-linux.default = pkgs.mkShell.override { stdenv = pkgs.gcc11Stdenv; } {
         packages = [
           pkgs.cmake

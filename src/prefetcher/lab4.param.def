@@ -1,15 +1,12 @@
-// ipcp at the dcache, every lookahead counts steps of its class
 DEF_PARAM(ipcp_ip_table_n        , IPCP_IP_TABLE_N        , uns   , uns   , 1024  , )
-DEF_PARAM(ipcp_cspt_n            , IPCP_CSPT_N            , uns   , uns   , 1     , )
 DEF_PARAM(ipcp_rst_n             , IPCP_RST_N             , uns   , uns   , 8     , )
 DEF_PARAM(ipcp_rst_dense         , IPCP_RST_DENSE         , uns   , uns   , 24    , )
 DEF_PARAM(ipcp_filter_n          , IPCP_FILTER_N          , uns   , uns   , 64    , )
 DEF_PARAM(ipcp_gs_degree         , IPCP_GS_DEGREE         , uns   , uns   , 6     , )
+// every lookahead counts steps of its class
 DEF_PARAM(ipcp_gs_lookahead      , IPCP_GS_LOOKAHEAD      , uns   , uns   , 6     , )
 DEF_PARAM(ipcp_cs_degree         , IPCP_CS_DEGREE         , uns   , uns   , 3     , )
 DEF_PARAM(ipcp_cs_lookahead      , IPCP_CS_LOOKAHEAD      , uns   , uns   , 3     , )
-DEF_PARAM(ipcp_cplx_degree       , IPCP_CPLX_DEGREE       , uns   , uns   , 3     , )
-DEF_PARAM(ipcp_cplx_conf         , IPCP_CPLX_CONF         , uns   , uns   , 4     , )
 DEF_PARAM(ipcp_nl                , IPCP_NL                , Flag  , Flag  , TRUE  , )
 DEF_PARAM(ipcp_nl_degree         , IPCP_NL_DEGREE         , uns   , uns   , 2     , )
 
@@ -19,7 +16,6 @@ DEF_PARAM(ipcp_ps_hist           , IPCP_PS_HIST           , uns   , uns   , 8   
 DEF_PARAM(ipcp_ps_conf           , IPCP_PS_CONF           , uns   , uns   , 8     , )
 DEF_PARAM(ipcp_ps_degree         , IPCP_PS_DEGREE         , uns   , uns   , 4     , )
 DEF_PARAM(ipcp_ps_lookahead      , IPCP_PS_LOOKAHEAD      , uns   , uns   , 32    , )
-DEF_PARAM(ipcp_ps_xpage          , IPCP_PS_XPAGE          , Flag  , Flag  , TRUE  , )
 
 // periodic history is held in this many side slots, ip entries carry none
 DEF_PARAM(ipcp_ps_side_n         , IPCP_PS_SIDE_N         , uns   , uns   , 128   , )
@@ -38,19 +34,16 @@ DEF_PARAM(ipcp_ps_la_up          , IPCP_PS_LA_UP          , uns   , uns   , 3   
 DEF_PARAM(ipcp_ps_la_dn          , IPCP_PS_LA_DN          , uns   , uns   , 1     , )
 DEF_PARAM(ipcp_ps_la_bits        , IPCP_PS_LA_BITS        , uns   , uns   , 10    , )
 
-// ipcp_acc_hi, ipcp_acc_lo and ipcp_ip_gate are percents
 DEF_PARAM(ipcp_ptt_n             , IPCP_PTT_N             , uns   , uns   , 512   , )
 DEF_PARAM(ipcp_throttle          , IPCP_THROTTLE          , Flag  , Flag  , TRUE  , )
 DEF_PARAM(ipcp_acc_epoch         , IPCP_ACC_EPOCH         , uns   , uns   , 256   , )
+// ipcp_acc_hi, ipcp_acc_lo and ipcp_ip_gate are percents
 DEF_PARAM(ipcp_acc_hi            , IPCP_ACC_HI            , uns   , uns   , 40    , )
 DEF_PARAM(ipcp_acc_lo            , IPCP_ACC_LO            , uns   , uns   , 15    , )
 DEF_PARAM(ipcp_ip_gate           , IPCP_IP_GATE           , uns   , uns   , 20    , )
 DEF_PARAM(ipcp_sample_n          , IPCP_SAMPLE_N          , uns   , uns   , 8     , )
 
 // temporal next miss table, ipcp_tempo_acc is a percent
-DEF_PARAM(ipcp_tempo             , IPCP_TEMPO             , Flag  , Flag  , TRUE  , )
-DEF_PARAM(ipcp_tempo_n           , IPCP_TEMPO_N           , uns   , uns   , 19456 , )
-DEF_PARAM(ipcp_tempo_ways        , IPCP_TEMPO_WAYS        , uns   , uns   , 4     , )
 DEF_PARAM(ipcp_tempo_conf        , IPCP_TEMPO_CONF        , uns   , uns   , 2     , )
 DEF_PARAM(ipcp_tempo_degree      , IPCP_TEMPO_DEGREE      , uns   , uns   , 4     , )
 DEF_PARAM(ipcp_tempo_acc         , IPCP_TEMPO_ACC         , uns   , uns   , 30    , )
@@ -60,10 +53,6 @@ DEF_PARAM(ipcp_tempo_sel         , IPCP_TEMPO_SEL         , uns   , uns   , 4   
 DEF_PARAM(ipcp_tempo_sel_ring    , IPCP_TEMPO_SEL_RING    , uns   , uns   , 2     , )
 DEF_PARAM(ipcp_tempo_sel_gate    , IPCP_TEMPO_SEL_GATE    , uns   , uns   , 75    , )
 
-// in far mode events within ipcp_tempo_far lines of the last ipcp_tempo_far_ring stay out of the table, ring is 1 to 16
-DEF_PARAM(ipcp_tempo_far         , IPCP_TEMPO_FAR         , uns   , uns   , 1     , )
-DEF_PARAM(ipcp_tempo_far_ring    , IPCP_TEMPO_FAR_RING    , uns   , uns   , 1     , )
-
 // producer keyed memo, ring 1 to 64 lines, pace 1 to 15 hook calls per issue, hyst 1 to 7 loads, exit a percent, idle 0 to 24 and slow 0 to 26 are log2 hook calls with 0 no limit
 DEF_PARAM(ipcp_pam_ring          , IPCP_PAM_RING          , uns   , uns   , 64    , )
 DEF_PARAM(ipcp_pam_pace          , IPCP_PAM_PACE          , uns   , uns   , 3     , )
@@ -72,7 +61,7 @@ DEF_PARAM(ipcp_pam_exit          , IPCP_PAM_EXIT_PCT      , uns   , uns   , 40  
 DEF_PARAM(ipcp_pam_idle          , IPCP_PAM_IDLE          , uns   , uns   , 20    , )
 DEF_PARAM(ipcp_pam_slow          , IPCP_PAM_SLOW          , uns   , uns   , 23    , )
 
-// 1 to 7, a memo trial window passes when its first uses times 93 reach this times the temporal first uses
+// 1 to 7, a memo trial window passes when its first uses times PT_SAMPLE reach this times the temporal first uses
 DEF_PARAM(ipcp_pam_duel_x        , IPCP_PAM_DUEL_X        , uns   , uns   , 2     , )
 
 // run only temporal training, k is 2 to 32 events, cut, pres, acc and exit are percents, conf 1 to 3, ep 15 to 20 is log2 events, min 0 to 4095 lines
@@ -92,12 +81,14 @@ DEF_PARAM(ipcp_dbl_exit          , IPCP_DBL_EXIT_PCT      , uns   , uns   , 10  
 // sift class of a binary heap, lmin 2 to 15 is the first level whose children are queued, exit a percent
 DEF_PARAM(ipcp_sift_lmin         , IPCP_SIFT_LMIN         , uns   , uns   , 7     , )
 DEF_PARAM(ipcp_sift_exit         , IPCP_SIFT_EXIT_PCT     , uns   , uns   , 15    , )
+
 DEF_PARAM(ipcp_dfar_n            , IPCP_DFAR_N            , uns   , uns   , 32    , )
 DEF_PARAM(ipcp_dfar_tab_n        , IPCP_DFAR_TAB_N        , uns   , uns   , 512   , )
 DEF_PARAM(ipcp_dfar_conf         , IPCP_DFAR_CONF         , uns   , uns   , 1     , )
 DEF_PARAM(ipcp_dfar_deg          , IPCP_DFAR_DEG          , uns   , uns   , 2     , )
 DEF_PARAM(ipcp_dfar_qmax         , IPCP_DFAR_QMAX         , uns   , uns   , 3     , )
 DEF_PARAM(ipcp_dfar_exit         , IPCP_DFAR_EXIT_PCT     , uns   , uns   , 10    , )
+
 DEF_PARAM(lab4_afp_n             , LAB4_AFP_N             , uns   , uns   , 8     , )
 DEF_PARAM(lab4_afp_thr           , LAB4_AFP_THR           , uns   , uns   , 2     , )
 DEF_PARAM(lab4_afp_filt          , LAB4_AFP_FILT          , uns   , uns   , 128   , )
@@ -124,9 +115,9 @@ DEF_PARAM(ipcp_spat_region       , IPCP_SPAT_REGION       , uns   , uns   , 32  
 // spatial waits while more than this percent of the last 64 dcache queue attempts were refused
 DEF_PARAM(ipcp_spat_qmax         , IPCP_SPAT_QMAX         , uns   , uns   , 30    , )
 
-// spp at the mlc, spp_pf_thresh is a percent confidence
 DEF_PARAM(spp_st_n               , SPP_ST_N               , uns   , uns   , 256   , )
 DEF_PARAM(spp_filter_n           , SPP_FILTER_N           , uns   , uns   , 512   , )
+// a percent confidence
 DEF_PARAM(spp_pf_thresh          , SPP_PF_THRESH          , uns   , uns   , 20    , )
 DEF_PARAM(spp_max_depth          , SPP_MAX_DEPTH          , uns   , uns   , 16    , )
 
@@ -139,11 +130,11 @@ DEF_PARAM(lab4_mlc_nl_chain_deg  , LAB4_MLC_NL_CHAIN_DEG  , uns   , uns   , 12  
 DEF_PARAM(lab4_mlc_nl_pend       , LAB4_MLC_NL_PEND       , uns   , uns   , 4     , )
 DEF_PARAM(lab4_mlc_nl_pend_fill  , LAB4_MLC_NL_PEND_FILL  , uns   , uns   , 4     , )
 
-// pmp at the mlc, a line is prefetched when touched in pmp_thresh percent of the generations of its pattern
 DEF_PARAM(pmp_at_n               , PMP_AT_N               , uns   , uns   , 32    , )
 DEF_PARAM(pmp_ppt_n              , PMP_PPT_N              , uns   , uns   , 512   , )
 DEF_PARAM(pmp_pending_n          , PMP_PENDING_N          , uns   , uns   , 64    , )
 DEF_PARAM(pmp_min_gen            , PMP_MIN_GEN            , uns   , uns   , 4     , )
+// a line is prefetched when touched in pmp_thresh percent of the generations of its pattern
 DEF_PARAM(pmp_thresh             , PMP_THRESH             , uns   , uns   , 20    , )
 
 // a pc pattern with fewer than pmp_gate percent of its prefetches used only samples, 0 is off
